@@ -19,6 +19,13 @@ A small Windows app to install, update, choose and remove the
 Windows on x64. Installing, updating and uninstalling need administrator
 approval, because screen savers are installed into System32.
 
+## Install
+
+Download `Osrung-<version>-x64.msi` from the
+[latest release](https://github.com/CodeGator/Osrung/releases/latest). It
+installs into Program Files and adds a Start menu shortcut. There is also a
+portable zip, which needs no installing.
+
 ## Build and run
 
 With [Rust](https://rustup.rs) 1.100 or later:
@@ -27,10 +34,11 @@ With [Rust](https://rustup.rs) 1.100 or later:
 cargo build --release
 ```
 
-The app is `target\release\osrung.exe`, a single file that needs no installer.
+The app is `target\release\osrung.exe`, a single self-contained file.
 It is not code-signed, so Windows may call its publisher unknown.
 
-Run the tests with `cargo test`.
+Run the tests with `cargo test`. `tools\build-installer.ps1` builds the
+installer, and needs the WiX Toolset v5.
 
 ## How screen savers are found
 
