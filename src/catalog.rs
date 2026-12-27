@@ -29,6 +29,65 @@ pub struct Catalog {
     pub savers: Vec<Saver>,
 }
 
+impl Saver {
+    /// Whether every field that is acted on is of the shape GitHub gives it. What the cache and
+    /// the network say is not believed until this holds: the name and version end up in file
+    /// names, the address is downloaded from and the page is opened.
+    pub fn is_sound(&self) -> bool {
+        let repo = format!("https://github.com/{OWNER}/{}", self.name);
+        valid_name(&self.name)
+            && valid_version(&self.version)
+            && valid_sha256(&self.sha256)
+            && same_text(&self.page, &repo)
+            && starts_with_text(&self.msi_url, &format!("{repo}/releases/download/"))
+            && plain_url(&self.msi_url)
+            && self.screenshot.as_ref().is_none_or(|url| {
+                let raw = format!("https://raw.githubusercontent.com/{OWNER}/{}/", self.name);
+                starts_with_text(url, &raw) && plain_url(url)
+            })
+    }
+}
+
+/// A repository name that is safe in a file name: letters, digits, `-` and `_`, ending as the
+/// savers' do.
+pub fn valid_name(name: &str) -> bool {
+    name.len() <= 100
+        && name.ends_with(SUFFIX)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Up to four numbers separated by dots, as in a release tag without its `v`.
+pub fn valid_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() <= 4
+        && parts
+            .iter()
+            .all(|p| (1..=9).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 64 hexadecimal digits.
+pub fn valid_sha256(sum: &str) -> bool {
+    sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn starts_with_text(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// An address with nothing in it that could lead somewhere else or be read two ways.
+fn plain_url(url: &str) -> bool {
+    url.bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'%' | b'?' | b'#' | b'@' | b'"'))
+        && !url.contains("..")
+}
+
 impl Catalog {
     pub fn is_stale(&self) -> bool {
         now().saturating_sub(self.fetched_at) > MAX_AGE
@@ -49,11 +108,15 @@ pub fn data_dir() -> PathBuf {
         .join("Osrung")
 }
 
+/// The cache is a file the user can write, so what it holds is checked like a reply from the
+/// network.
 pub fn load_cache() -> Catalog {
-    fs::read(data_dir().join("catalog.json"))
+    let mut catalog: Catalog = fs::read(data_dir().join("catalog.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    catalog.savers.retain(Saver::is_sound);
+    catalog
 }
 
 /// Windows' own TLS and trusted certificates.
@@ -71,16 +134,55 @@ fn agent() -> ureq::Agent {
         .https_only(true)
         .user_agent("Osrung")
         .http_status_as_error(false)
+        // Followed by `get`, which checks where each redirect leads.
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(120)))
         .build()
         .into()
 }
 
+/// Where Osrung downloads from, and is sent on to: GitHub, and where it keeps release files.
+fn trusted_host(url: &str) -> bool {
+    const HOSTS: [&str; 5] = [
+        "api.github.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+    ];
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|host| HOSTS.contains(&host))
+}
+
 fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let mut url = url.to_string();
+    for _ in 0..5 {
+        if !trusted_host(&url) {
+            return Err(format!("{url} is not somewhere Osrung downloads from."));
+        }
+        let response = agent
+            .get(&url)
+            .call()
+            .map_err(|e| format!("Could not reach {url}: {e}"))?;
+        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            url = response
+                .headers()
+                .get("location")
+                .and_then(|l| l.to_str().ok())
+                .ok_or("GitHub redirected a download nowhere.")?
+                .to_string();
+            continue;
+        }
+        return read_reply(response, &url);
+    }
+    Err("GitHub redirected a download too often.".into())
+}
+
+fn read_reply(
+    mut response: ureq::http::Response<ureq::Body>,
+    url: &str,
+) -> Result<Vec<u8>, String> {
     let status = response.status().as_u16();
     if status == 403 || status == 429 {
         return Err("GitHub's hourly request limit is used up. Try again later.".into());
@@ -103,9 +205,7 @@ fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, String> {
 }
 
 fn is_saver_repo(repo: &Value) -> bool {
-    repo["name"].as_str().is_some_and(|n| n.ends_with(SUFFIX))
-        && repo["fork"] != true
-        && repo["private"] != true
+    repo["name"].as_str().is_some_and(valid_name) && repo["fork"] != true && repo["private"] != true
 }
 
 /// The version and the x64 installer of a release, if it has one with a checksum.
@@ -117,7 +217,9 @@ fn release_parts(release: &Value) -> Option<(String, String, String)> {
         .find(|a| a["name"].as_str().is_some_and(|n| n.ends_with("x64.msi")))?;
     let url = msi["browser_download_url"].as_str()?;
     let sha256 = msi["digest"].as_str()?.strip_prefix("sha256:")?;
-    Some((version.into(), url.into(), sha256.into()))
+    // Sound only if it is also from this repository; `Saver::is_sound` checks that.
+    (valid_version(version) && valid_sha256(sha256) && plain_url(url))
+        .then(|| (version.into(), url.into(), sha256.to_ascii_lowercase()))
 }
 
 /// The first picture under `docs/images` that the README shows, other than the settings dialog.
@@ -162,7 +264,7 @@ pub fn fetch() -> Result<Catalog, String> {
         let screenshot = get(&agent, &format!("{raw}/README.md")).ok().and_then(|b| {
             screenshot_path(&String::from_utf8_lossy(&b)).map(|p| format!("{raw}/{p}"))
         });
-        savers.push(Saver {
+        let saver = Saver {
             name: name.into(),
             description: repo["description"].as_str().unwrap_or_default().into(),
             page: repo["html_url"].as_str().unwrap_or_default().into(),
@@ -170,7 +272,11 @@ pub fn fetch() -> Result<Catalog, String> {
             msi_url,
             sha256,
             screenshot,
-        });
+        };
+        // One that is not as GitHub gives them is left out, not trusted.
+        if saver.is_sound() {
+            savers.push(saver);
+        }
     }
     savers.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -184,6 +290,25 @@ pub fn fetch() -> Result<Catalog, String> {
         let _ = fs::write(data_dir().join("catalog.json"), json);
     }
     Ok(catalog)
+}
+
+/// The checksum GitHub publishes for a saver's installer: asked afresh, from GitHub, by the copy
+/// of Osrung that runs with administrator rights, rather than taken from what started it.
+pub fn published_sha256(name: &str, version: &str) -> Result<String, String> {
+    if !valid_name(name) || !valid_version(version) {
+        return Err("Not the name of a screen saver.".into());
+    }
+    let url = format!("https://api.github.com/repos/{OWNER}/{name}/releases?per_page=30");
+    let releases = get_json(&agent(), &url)?;
+    releases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .filter_map(release_parts)
+        .find(|(v, ..)| v == version)
+        .map(|(.., sha256)| sha256)
+        .ok_or_else(|| format!("GitHub does not list {name} {version}."))
 }
 
 /// A saver's screenshot, from the cache or else from GitHub.
@@ -209,6 +334,12 @@ pub fn matches_checksum(bytes: &[u8], expected: &str) -> bool {
 
 /// Downloads a saver's installer and checks it against the release's checksum.
 pub fn download(saver: &Saver, folder: &Path) -> Result<PathBuf, String> {
+    if !saver.is_sound() {
+        return Err(format!(
+            "The details of {} are not as expected, so it was not downloaded.",
+            saver.name
+        ));
+    }
     let bytes = get(&agent(), &saver.msi_url)?;
     if !matches_checksum(&bytes, &saver.sha256) {
         return Err("The download does not match its checksum, so it was not run.".into());
@@ -253,11 +384,11 @@ mod tests {
         let release = json!({"tag_name": "v0.3.0", "assets": [
             {"name": "A-0.3.0-x64-portable.zip"},
             {"name": "A-0.3.0-x64.msi", "browser_download_url": "https://x/a.msi",
-             "digest": "sha256:abc"},
+             "digest": "sha256:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"},
         ]});
         assert_eq!(
             release_parts(&release),
-            Some(("0.3.0".into(), "https://x/a.msi".into(), "abc".into()))
+            Some(("0.3.0".into(), "https://x/a.msi".into(), "ab".repeat(32)))
         );
         assert_eq!(
             release_parts(&json!({"tag_name": "v1", "assets": []})),
@@ -285,6 +416,92 @@ mod tests {
         assert!(!real.to_string_lossy().starts_with(r"\\?\"));
         assert_eq!(fs::read(&real).unwrap(), b"x");
         fs::remove_file(&file).unwrap();
+    }
+
+    fn saver() -> Saver {
+        Saver {
+            name: "KoiPondScreenSaver".into(),
+            description: String::new(),
+            page: "https://github.com/CodeGator/KoiPondScreenSaver".into(),
+            version: "0.3.0".into(),
+            msi_url: "https://github.com/CodeGator/KoiPondScreenSaver/releases/download/v0.3.0/\
+                      KoiPond-0.3.0-x64.msi"
+                .into(),
+            sha256: "ab".repeat(32),
+            screenshot: Some(
+                "https://raw.githubusercontent.com/CodeGator/KoiPondScreenSaver/HEAD/docs/images/a.png"
+                    .into(),
+            ),
+        }
+    }
+
+    #[test]
+    fn trusts_only_savers_as_github_gives_them() {
+        assert!(saver().is_sound());
+        let bad: [fn(&mut Saver); 9] = [
+            |s| s.version = r"1.0\..\..\x".into(),
+            |s| s.version = "../1".into(),
+            |s| s.name = r"..\evilScreenSaver".into(),
+            |s| s.sha256 = "zz".repeat(32),
+            |s| s.page = "file:///C:/Windows/System32/calc.exe".into(),
+            |s| s.msi_url = "https://evil.example/KoiPond-0.3.0-x64.msi".into(),
+            |s| {
+                s.msi_url = "https://github.com/CodeGator/KoiPondScreenSaver/releases/download/../../../x.msi".into()
+            },
+            |s| {
+                s.msi_url =
+                    "https://github.com/CodeGator/OtherScreenSaver/releases/download/v1/a.msi"
+                        .into()
+            },
+            |s| s.screenshot = Some("https://evil.example/a.png".into()),
+        ];
+        for (i, change) in bad.iter().enumerate() {
+            let mut s = saver();
+            change(&mut s);
+            assert!(!s.is_sound(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn follows_redirects_only_to_github() {
+        assert!(trusted_host("https://github.com/CodeGator/x"));
+        assert!(trusted_host(
+            "https://release-assets.githubusercontent.com/a?b=c"
+        ));
+        for url in [
+            "http://github.com/x",
+            "https://github.com.evil.example/x",
+            "https://evil.example/github.com/",
+            "https://user@github.com/x",
+            "ftp://github.com/x",
+        ] {
+            assert!(!trusted_host(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn reads_only_sound_releases() {
+        let release = |tag: &str, url: &str, digest: &str| {
+            json!({"tag_name": tag, "assets": [
+                {"name": "A-x64.msi", "browser_download_url": url, "digest": digest}]})
+        };
+        assert!(
+            release_parts(&release(
+                "v1.0.0",
+                "https://x/a.msi",
+                &format!("sha256:{}", "a".repeat(64))
+            ))
+            .is_some()
+        );
+        assert!(
+            release_parts(&release(
+                r"v1\..\x",
+                "https://x/a.msi",
+                &format!("sha256:{}", "a".repeat(64))
+            ))
+            .is_none()
+        );
+        assert!(release_parts(&release("v1.0.0", "https://x/a.msi", "sha256:abc")).is_none());
     }
 
     #[test]

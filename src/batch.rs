@@ -36,12 +36,37 @@ fn lock_checked(path: &Path, sha256: &str) -> Option<File> {
 }
 
 /// The administrator's side. `args` are pairs of installer and checksum. Returns the exit code.
+/// The saver's name and version, from an installer's file name as [`catalog::download`] makes it.
+fn named(path: &Path) -> Option<(&str, &str)> {
+    let stem = path.file_name()?.to_str()?.strip_suffix("-x64.msi")?;
+    let (name, version) = stem.rsplit_once('-')?;
+    (catalog::valid_name(name) && catalog::valid_version(version)).then_some((name, version))
+}
+
+/// Whether to install `path`. This copy has administrator rights, and what it is told on its
+/// command line comes from a process that has not, so the checksum it is given is not enough:
+/// GitHub is asked what the checksum of that saver's release is.
+fn permitted(
+    path: &Path,
+    sha256: &str,
+    published: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> bool {
+    let Some((name, version)) = named(path) else {
+        return false;
+    };
+    catalog::valid_sha256(sha256)
+        && published(name, version).is_ok_and(|sum| sum.eq_ignore_ascii_case(sha256))
+}
+
 pub fn run(args: &[OsString]) -> i32 {
     let mut code = 0;
     for pair in args.chunks(2) {
         let [path, sha256] = pair else { return 1 };
         let path = Path::new(path);
-        let Some(_lock) = sha256.to_str().and_then(|s| lock_checked(path, s)) else {
+        let sha256 = sha256
+            .to_str()
+            .filter(|s| permitted(path, s, catalog::published_sha256));
+        let Some(_lock) = sha256.and_then(|s| lock_checked(path, s)) else {
             code = 1;
             continue;
         };
@@ -169,6 +194,33 @@ mod tests {
         assert_eq!(
             parameters(&installers),
             OsString::from(r#"--install-batch "C:\a b\x.msi" abc"#)
+        );
+    }
+
+    #[test]
+    fn installs_only_what_github_publishes() {
+        let sum = "ab".repeat(32);
+        let installer = Path::new(r"C:\x\KoiPondScreenSaver-0.3.0-x64.msi");
+        let says = |s: String| move |_: &str, _: &str| Ok(s);
+        assert!(permitted(installer, &sum, says(sum.clone())));
+        // A checksum that is not the published one, as for a file someone swapped in.
+        assert!(!permitted(installer, &"cd".repeat(32), says(sum.clone())));
+        // Not asked about, or not answered.
+        assert!(!permitted(
+            Path::new(r"C:\x\evil.msi"),
+            &sum,
+            says(sum.clone())
+        ));
+        assert!(!permitted(installer, &sum, |_, _| Err("offline".into())));
+        assert!(!permitted(installer, "abc", says("abc".into())));
+        let asked = std::cell::RefCell::new(None);
+        permitted(installer, &sum, |n, v| {
+            *asked.borrow_mut() = Some((n.to_string(), v.to_string()));
+            Err(String::new())
+        });
+        assert_eq!(
+            asked.take(),
+            Some(("KoiPondScreenSaver".into(), "0.3.0".into()))
         );
     }
 

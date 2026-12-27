@@ -43,6 +43,12 @@ The preview is the first `docs/images/*.png` in the repository's README, other t
 Each download is checked against its checksum before it is run. That catches a damaged download,
 but not a release that was replaced by someone with access to the repository.
 
+Nothing in the list is believed until it has the shape GitHub gives it (`Saver::is_sound`): names
+and versions that are safe in a file name, and addresses that lead to `github.com/CodeGator`
+(downloads may be redirected only to GitHub's own hosts). The cached list is checked the same way,
+because the user can edit it. The copy of Osrung that **Update all** starts as administrator does
+not take its checksums from its command line either: it asks GitHub for each release's checksum.
+
 The list is kept for six hours in `%LOCALAPPDATA%\CodeGator\Osrung`, and **Refresh** fetches it again.
 GitHub allows 60 requests an hour without signing in, and one refresh uses about one for each
 screen saver.
