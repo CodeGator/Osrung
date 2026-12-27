@@ -11,6 +11,7 @@ mod chrome;
 mod fonts;
 mod guide;
 mod system;
+mod updates;
 mod view;
 
 fn main() -> eframe::Result {
@@ -18,6 +19,21 @@ fn main() -> eframe::Result {
     if args.first().is_some_and(|a| a == batch::SWITCH) {
         std::process::exit(batch::run(&args[1..]));
     }
+    // The copy of Osrung that installs an update has no window of its own.
+    if let [flag, job] = args.as_slice()
+        && flag == updates::install::INSTALL
+    {
+        updates::install::run_helper(job.as_ref());
+        return Ok(());
+    }
+    // Started again after an update, with how it went.
+    let report = match args.as_slice() {
+        [flag, report] if flag == updates::install::AFTER => {
+            updates::install::take_report(report.as_ref())
+        }
+        _ => None,
+    };
+    std::thread::spawn(updates::install::tidy);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])
@@ -27,6 +43,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Osrung",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc.egui_ctx.clone())))),
+        Box::new(|cc| Ok(Box::new(app::App::new(cc.egui_ctx.clone(), report)))),
     )
 }

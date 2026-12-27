@@ -55,15 +55,18 @@ pub fn load_cache() -> Catalog {
         .unwrap_or_default()
 }
 
-fn agent() -> ureq::Agent {
+/// Windows' own TLS and trusted certificates.
+pub fn tls() -> ureq::tls::TlsConfig {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build()
+}
+
+fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(tls())
         .https_only(true)
         .user_agent("Osrung")
         .http_status_as_error(false)

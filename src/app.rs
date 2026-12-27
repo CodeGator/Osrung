@@ -7,6 +7,8 @@ use crate::catalog::{self, Catalog, Saver};
 use crate::chrome::{self, Command};
 use crate::guide::Guide;
 use crate::system::{self, Installed, Settings};
+use crate::updates::install::{self, Outcome, Report};
+use crate::updates::{self, Ready, Step, UpdateCheck};
 use crate::view::View;
 use eframe::egui::{self, Color32, RichText};
 use std::collections::HashMap;
@@ -19,7 +21,7 @@ const PANEL: egui::Vec2 = egui::vec2(320.0, 320.0);
 const KEYS: &[(&str, &str)] = &[
     ("F1", "User guide"),
     ("F5", "Refresh the list"),
-    ("Esc", "Close the About window"),
+    ("Esc", "Close the About or update window"),
 ];
 
 enum Message {
@@ -57,10 +59,15 @@ pub struct App {
     had_focus: bool,
     about: about::AboutState,
     guide: Guide,
+    /// Where updates of Osrung itself come from.
+    updater: updates::Setup,
+    /// The window of Check for updates, while it is open.
+    update_check: Option<UpdateCheck>,
 }
 
 impl App {
-    pub fn new(ctx: egui::Context) -> Self {
+    /// `report` is what the update's helper said, if it started this copy.
+    pub fn new(ctx: egui::Context, report: Option<Report>) -> Self {
         ctx.set_fonts(crate::fonts::definitions());
         let (sender, receiver) = channel();
         let mut app = Self {
@@ -79,11 +86,16 @@ impl App {
             had_focus: true,
             about: about::AboutState::default(),
             guide: Guide::default(),
+            updater: updates::Setup::default(),
+            update_check: None,
         };
         if app.catalog.is_stale() {
             app.refresh();
         } else {
             app.load_pictures();
+        }
+        if let Some(report) = report {
+            app.status = said(&report);
         }
         app
     }
@@ -246,8 +258,46 @@ impl App {
                 self.report(result, String::new());
             }
             Command::Guide => self.guide.bring_up(&self.ctx),
+            Command::CheckForUpdates => {
+                self.update_check = Some(UpdateCheck::start(&self.ctx, &self.updater.latest));
+            }
             Command::About => self.about.open = true,
             Command::Exit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    /// Draws the window of Check for updates, and does what it asks for.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(check) = &mut self.update_check else {
+            return;
+        };
+        match check.show(ctx, &self.updater) {
+            Step::Stay => {}
+            Step::Close => self.update_check = None,
+            Step::Install(ready) => {
+                self.update_check = None;
+                self.install_update(&ready);
+            }
+        }
+    }
+
+    /// Starts the helper that installs the download, and closes so that it can.
+    fn install_update(&mut self, ready: &Ready) {
+        let started = if self.busy {
+            Err("Wait for the installation under way to finish, then update Osrung.".to_string())
+        } else if (self.updater.others)() != Ok(false) {
+            Err("Close the other copies of Osrung, then update again.".to_string())
+        } else {
+            install::prepare(ready)
+                .and_then(|(helper, job)| (self.updater.launch)(&helper, &job))
+                .map_err(|e| format!("Could not update Osrung: {e}"))
+        };
+        match started {
+            Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(why) => {
+                updates::discard(ready);
+                self.status = Err(why);
+            }
         }
     }
 
@@ -444,6 +494,24 @@ impl App {
     }
 }
 
+/// How an update of Osrung went, for the status bar.
+fn said(report: &Report) -> Result<String, String> {
+    let version = &report.version;
+    match &report.outcome {
+        Outcome::Installed => Ok(format!("Osrung was updated to {version}.")),
+        Outcome::RestartNeeded => Ok(format!(
+            "Osrung {version} is installed once Windows has restarted."
+        )),
+        Outcome::Cancelled => Err(format!(
+            "Osrung {version} was not installed: the installation was cancelled."
+        )),
+        Outcome::Failed(why) => Err(format!(
+            "Osrung {version} was not installed. {why} Log: {}",
+            report.log.display()
+        )),
+    }
+}
+
 /// The largest rectangle of the picture's shape that fits in `area`, centered.
 fn fit(size: egui::Vec2, area: egui::Rect) -> egui::Rect {
     let scale = (area.width() / size.x).min(area.height() / size.y);
@@ -496,6 +564,7 @@ impl eframe::App for App {
         });
         self.guide.show(ui.ctx(), KEYS);
         about::show(ui.ctx(), &mut self.about);
+        self.update_window(ui.ctx());
         if let Some(command) = command {
             self.obey(command);
         }

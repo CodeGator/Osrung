@@ -46,6 +46,27 @@ The list is kept for six hours in `%LOCALAPPDATA%\Osrung`, and **Refresh** fetch
 GitHub allows 60 requests an hour without signing in, and one refresh uses about one for each
 screen saver.
 
+## Updates
+
+**Help > Check for updates** asks GitHub for the latest published release. An installed copy (one
+whose folder matches the installer's `InstallFolder` registry value) can update itself: it
+downloads the installer, `SHA256SUMS.txt` and its signature from the release, accepts them only if
+the signature was made with the key in `src/updates/update-key.pub` and the checksum matches, then
+starts a copy of itself from the temporary files, which runs the installer once Osrung has closed.
+
+The private key stays with the maintainer, in `~/.minisign/osrung.key`, and signing needs
+[minisign](https://jedisct1.github.io/minisign/):
+
+- `powershell -ExecutionPolicy Bypass -File .\tools\sign-release.ps1 -Init` makes the key, once. Commit the public key it writes, and back up
+  the private key: without it, installed copies can't be updated.
+- `powershell -ExecutionPolicy Bypass -File .\tools\sign-release.ps1` signs the draft of a release before it is published.
+
+| File | What is in it |
+|---|---|
+| `src/updates.rs` | The window, and asking GitHub for the latest release |
+| `src/updates/download.rs` | Downloading the installer and checking it |
+| `src/updates/install.rs` | The helper that installs it |
+
 ## Releasing
 
 The steps are in [CLAUDE.md](../CLAUDE.md), under "Release to GitHub".

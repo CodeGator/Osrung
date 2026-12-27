@@ -18,7 +18,7 @@
 ## "Release to GitHub"
 
 Means every step below, in order, without stopping to ask in between, and without asking for the
-next version number. Stop only if a step fails, and say which. A release is not done until it is
+next version number. Stop only if a step fails, and say which, or at the signing stop in step 4. A release is not done until it is
 published and the next branch exists.
 
 1. **Check.** The tree is clean but for what is meant to go. `cargo fmt --all --check`,
@@ -34,7 +34,14 @@ published and the next branch exists.
    `SHA256SUMS.txt`): download them into a new, empty folder under `target/` and run
    `sha256sum -c SHA256SUMS.txt` there. Don't run what was downloaded; delete that folder once
    the check has passed.
-5. **Publish it:** `gh release edit v<version> --draft=false --latest`. Check the tag `v<version>`
+   **Signing stop (the one place to stop and ask):** installed copies accept an update only if
+   `SHA256SUMS.txt` is signed with the maintainer's minisign key, whose passphrase only the owner
+   knows and Claude can't type. Ask the owner to run `powershell -ExecutionPolicy Bypass -File .\tools\sign-release.ps1` in a terminal at
+   the repository root (minisign on PATH; `docs/development.md`, "Updates"), and to say when it
+   is done. Never ask for the passphrase, and never put the key in CI. Then check that
+   `gh release view v<version> --json assets` lists `SHA256SUMS.txt.minisig`. Re-running the
+   workflow deletes the signature, so sign again after any rebuild.
+5. **Publish it** (only once the signature is on the draft): `gh release edit v<version> --draft=false --latest`. Check the tag `v<version>`
    is on the pushed commit. Don't change a published release; raise the version instead.
 6. **Start the next version branch** from `main`: `git switch -c <next> main`, where `<next>` is
    the next minor number unless told otherwise. Bump `version` in `Cargo.toml` (and `Cargo.lock`),

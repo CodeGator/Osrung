@@ -110,7 +110,11 @@ const GUIDE: &[Section] = &[
         text: &[
             "Osrung keeps the list it got from GitHub for six hours. Press F5, or Refresh on the toolbar, to ask again now.",
             "GitHub allows only so many requests an hour from one address. If Osrung says the limit is used up, try again later; the list it already has stays on screen.",
-            "Osrung does not update itself. Newer versions are on its releases page on GitHub, which you can reach from the GitHub link under Help > About Osrung.",
+            "## Updating Osrung itself",
+            "Choose Help > Check for updates to see whether a newer Osrung has been released. Osrung asks GitHub only when you do this, and downloads nothing until you say so.",
+            "• Update now: For an installed copy. Downloads the new version, checks that it is signed by CodeGator's key, closes Osrung, installs it and starts Osrung again. Windows asks for administrator rights.",
+            "• Open the download page: For a portable copy, or if you would rather install it yourself.",
+            "Your screen savers are not touched. Update them with Update all.",
         ],
         pictures: &[],
     },

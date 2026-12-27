@@ -12,6 +12,7 @@ pub enum Command {
     Show(View),
     ScreenSaverSettings,
     Guide,
+    CheckForUpdates,
     About,
     Exit,
 }
@@ -71,6 +72,8 @@ pub fn menu(ui: &mut egui::Ui, state: State) -> Option<Command> {
         ui.menu_button("Help", |ui| {
             let button = egui::Button::new("User guide").shortcut_text("F1");
             item(ui, true, button, Command::Guide);
+            let button = egui::Button::new("Check for updates");
+            item(ui, true, button, Command::CheckForUpdates);
             ui.separator();
             item(ui, true, egui::Button::new("About Osrung"), Command::About);
         });

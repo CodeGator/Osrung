@@ -31,6 +31,10 @@
 
     <Component Id="Program" Directory="INSTALLFOLDER">
       <File Id="ProgramFile" Source="$(var.Program)" Name="Osrung.exe" KeyPath="yes" />
+      <!-- Osrung reads this to tell whether it was installed, and so can update itself
+           (src/updates/install.rs). -->
+      <RegistryValue Root="HKLM" Key="Software\CodeGator\Osrung" Name="InstallFolder"
+                     Type="string" Value="[INSTALLFOLDER]" />
     </Component>
 
     <Component Id="StartMenu" Directory="ProgramMenuFolder">

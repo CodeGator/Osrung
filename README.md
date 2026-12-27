@@ -29,6 +29,8 @@ choose which one runs, all from one window.
 - **Choose your screen saver**, preview it full screen and open its settings.
 - **Know where you stand:** the status bar counts what is installed and what has updates, and names
   the screen saver in use.
+- **Keep Osrung itself up to date:** **Help > Check for updates** finds a newer version, and an
+  installed copy can install it for you.
 - **Read the user guide** in the app, under **Help > User guide** or with **F1**.
 
 Osrung runs on Windows x64. Installing, updating and uninstalling need administrator approval,
