@@ -30,6 +30,8 @@ enum Message {
     Progress(String),
     /// An install, update or uninstall has ended.
     Done(Result<String, String>),
+    /// What is installed and chosen now, as found by a look in the background.
+    Scanned(HashMap<String, Installed>, Settings),
 }
 
 enum Action {
@@ -52,6 +54,9 @@ pub struct App {
     filter: Filter,
     installed: HashMap<String, Installed>,
     settings: Settings,
+    /// The installed saver that is the screen saver in use, worked out when something changes
+    /// rather than at every frame.
+    active: Option<String>,
     pictures: HashMap<String, egui::TextureHandle>,
     refreshing: bool,
     /// Whether an install, update or uninstall is under way.
@@ -89,6 +94,7 @@ impl App {
             filter: Filter::default(),
             installed: system::installed(),
             settings: system::settings(),
+            active: None,
             pictures: HashMap::new(),
             refreshing: false,
             busy: false,
@@ -100,6 +106,7 @@ impl App {
             updater: updates::Setup::default(),
             update_check: None,
         };
+        app.find_active();
         if app.catalog.is_stale() {
             app.refresh();
         } else {
@@ -126,7 +133,11 @@ impl App {
     fn refresh(&mut self) {
         self.refreshing = true;
         self.status = Ok(String::new());
-        self.spawn(|send| send(Message::Catalog(catalog::fetch())));
+        let previous = self.catalog.clone();
+        self.spawn(move |send| {
+            let fetched = catalog::fetch(&previous).map_err(|e| e.to_string());
+            send(Message::Catalog(fetched));
+        });
     }
 
     fn load_pictures(&self) {
@@ -137,6 +148,8 @@ impl App {
                     continue;
                 };
                 let Ok(picture) = image::load_from_memory(&bytes) else {
+                    // Not a picture, so not worth keeping to fail on again.
+                    catalog::forget_screenshot(&saver);
                     continue;
                 };
                 let mut small = picture.thumbnail(640, 360).to_rgba8();
@@ -151,6 +164,24 @@ impl App {
     fn rescan(&mut self) {
         self.installed = system::installed();
         self.settings = system::settings();
+        self.find_active();
+    }
+
+    /// Looks at what is installed and chosen without holding up the window.
+    fn rescan_in_background(&self) {
+        self.spawn(|send| send(Message::Scanned(system::installed(), system::settings())));
+    }
+
+    fn find_active(&mut self) {
+        self.active = self
+            .catalog
+            .savers
+            .iter()
+            .find(|s| {
+                self.installed.contains_key(&s.name)
+                    && self.settings.is_active(&system::saver_file(&s.name))
+            })
+            .map(|s| s.name.clone());
     }
 
     fn receive(&mut self) {
@@ -159,7 +190,10 @@ impl App {
                 Message::Catalog(result) => {
                     self.refreshing = false;
                     match result {
-                        Ok(catalog) => self.catalog = catalog,
+                        Ok(catalog) => {
+                            self.catalog = catalog;
+                            self.find_active();
+                        }
                         Err(error) => self.status = Err(error),
                     }
                     self.load_pictures();
@@ -169,6 +203,11 @@ impl App {
                     self.pictures.insert(name, texture);
                 }
                 Message::Progress(text) => self.status = Ok(text),
+                Message::Scanned(installed, settings) => {
+                    self.installed = installed;
+                    self.settings = settings;
+                    self.find_active();
+                }
                 Message::Done(result) => {
                     self.busy = false;
                     self.status = result;
@@ -186,12 +225,14 @@ impl App {
                 self.status = Ok(format!("Installing {}...", saver.name));
                 self.spawn(move |send| {
                     let folder = catalog::data_dir().join("downloads");
-                    let result = catalog::download(&saver, &folder).and_then(|msi| {
-                        let result = system::install(&msi).map_err(system::explain);
-                        // A leftover installer is harmless.
-                        let _ = std::fs::remove_file(msi);
-                        result
-                    });
+                    let result = catalog::download(&saver, &folder)
+                        .map_err(|e| e.to_string())
+                        .and_then(|msi| {
+                            let result = system::install(&msi).map_err(|e| e.to_string());
+                            // A leftover installer is harmless.
+                            let _ = std::fs::remove_file(msi);
+                            result
+                        });
                     send(Message::Done(result.map(|()| {
                         format!("Installed {} {}.", saver.name, saver.version)
                     })));
@@ -213,12 +254,14 @@ impl App {
                 self.status = Ok(format!("Uninstalling {name}..."));
                 let was_active = self.settings.is_active(&system::saver_file(&name));
                 self.spawn(move |send| {
-                    let result = system::uninstall(&installed.product_code).and_then(|()| {
-                        if was_active {
-                            system::set_active(None).map_err(|e| e.to_string())?;
-                        }
-                        Ok(format!("Uninstalled {name}."))
-                    });
+                    let result = system::uninstall(&installed.product_code)
+                        .map_err(|e| e.to_string())
+                        .and_then(|()| {
+                            if was_active {
+                                system::set_active(None).map_err(|e| e.to_string())?;
+                            }
+                            Ok(format!("Uninstalled {name}."))
+                        });
                     send(Message::Done(result));
                 });
             }
@@ -237,6 +280,7 @@ impl App {
     fn report(&mut self, result: std::io::Result<()>, success: String) {
         self.status = result.map(|()| success).map_err(|e| e.to_string());
         self.settings = system::settings();
+        self.find_active();
     }
 
     fn chrome_state(&self) -> chrome::State {
@@ -372,8 +416,7 @@ impl App {
     }
 
     fn is_active(&self, saver: &Saver) -> bool {
-        self.installed.contains_key(&saver.name)
-            && self.settings.is_active(&system::saver_file(&saver.name))
+        self.active.as_deref() == Some(saver.name.as_str())
     }
 
     fn picture(&self, ui: &mut egui::Ui, saver: &Saver, size: egui::Vec2) {
@@ -581,7 +624,7 @@ impl eframe::App for App {
         // Windows' own dialogs may have changed things while the user was away.
         let focus = ctx.input(|i| i.focused);
         if focus && !self.had_focus {
-            self.rescan();
+            self.rescan_in_background();
         }
         self.had_focus = focus;
     }

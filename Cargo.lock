@@ -1651,6 +1651,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 2.0.24",
  "ureq",
  "windows-sys 0.101.0",
  "winreg",

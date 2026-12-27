@@ -13,8 +13,8 @@ use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -49,7 +49,7 @@ fn named(path: &Path) -> Option<(&str, &str)> {
 fn permitted(
     path: &Path,
     sha256: &str,
-    published: impl FnOnce(&str, &str) -> Result<String, String>,
+    published: impl FnOnce(&str, &str) -> Result<String, catalog::Error>,
 ) -> bool {
     let Some((name, version)) = named(path) else {
         return false;
@@ -72,7 +72,7 @@ pub fn run(args: &[OsString]) -> i32 {
         };
         // The last failure's code tells the window why.
         if let Err(failure) = system::install(path) {
-            code = failure as i32;
+            code = failure.code() as i32;
         }
     }
     code
@@ -95,8 +95,26 @@ fn parameters(installers: &[(PathBuf, String)]) -> OsString {
 }
 
 /// Starts this program as administrator to run the installers, and waits for it.
-fn run_elevated(installers: &[(PathBuf, String)]) -> Result<u32, String> {
-    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+/// The longest Osrung waits for the administrator copy: a few installers, with their prompts.
+const LONGEST: u32 = 30 * 60 * 1000;
+
+/// Why the administrator copy could not be run or waited for.
+#[derive(Debug, thiserror::Error)]
+enum ElevateError {
+    #[error("Cancelled.")]
+    Cancelled,
+    #[error("Could not find this program: {0}")]
+    Program(#[source] std::io::Error),
+    #[error("Could not ask for administrator rights: {0}")]
+    Start(#[source] std::io::Error),
+    #[error("Windows did not say how the update is going, so Osrung cannot wait for it.")]
+    NoProcess,
+    #[error("Windows is still installing the updates. Look again in a while.")]
+    StillRunning,
+}
+
+fn run_elevated(installers: &[(PathBuf, String)]) -> Result<u32, ElevateError> {
+    let program = std::env::current_exe().map_err(ElevateError::Program)?;
     let (verb, file) = (wide("runas".as_ref()), wide(program.as_os_str()));
     let parameters = wide(&parameters(installers));
     let mut info = SHELLEXECUTEINFOW {
@@ -112,17 +130,29 @@ fn run_elevated(installers: &[(PathBuf, String)]) -> Result<u32, String> {
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let error = std::io::Error::last_os_error();
         return Err(if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            "Cancelled.".into()
+            ElevateError::Cancelled
         } else {
-            format!("Could not ask for administrator rights: {error}")
+            ElevateError::Start(error)
         });
     }
+    // Windows may have started the program without giving a handle to wait on.
+    if info.hProcess.is_null() {
+        return Err(ElevateError::NoProcess);
+    }
     let mut code = 1;
-    // SAFETY: SEE_MASK_NOCLOSEPROCESS gave us the process handle, which is closed only here.
-    unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
-        GetExitCodeProcess(info.hProcess, &mut code);
+    // SAFETY: ShellExecuteExW succeeded and, with SEE_MASK_NOCLOSEPROCESS, gave a process handle
+    // (checked above), which is closed only here.
+    let waited = unsafe {
+        let waited = WaitForSingleObject(info.hProcess, LONGEST);
+        if waited == WAIT_OBJECT_0 {
+            GetExitCodeProcess(info.hProcess, &mut code);
+        }
         CloseHandle(info.hProcess);
+        waited
+    };
+    if waited != WAIT_OBJECT_0 {
+        // It goes on running; what it has installed shows at the next look.
+        return Err(ElevateError::StillRunning);
     }
     // Which ones failed is worked out from what is installed afterwards.
     Ok(code)
@@ -145,7 +175,7 @@ pub fn update_all(
         ));
         match catalog::download(saver, folder) {
             Ok(msi) => installers.push((msi, saver.sha256.clone())),
-            Err(error) => problem = Some(error),
+            Err(error) => problem = Some(error.to_string()),
         }
     }
     if installers.is_empty() {
@@ -154,11 +184,14 @@ pub fn update_all(
 
     progress(format!("Installing {} updates...", installers.len()));
     let result = run_elevated(&installers);
-    for (msi, _) in &installers {
-        // A leftover installer is harmless.
-        let _ = std::fs::remove_file(msi);
+    // Only once it has ended: before that, they are still wanted. A leftover installer is
+    // harmless.
+    if result.is_ok() {
+        for (msi, _) in &installers {
+            let _ = std::fs::remove_file(msi);
+        }
     }
-    let code = result?;
+    let code = result.map_err(|e| e.to_string())?;
     // 1 is the administrator copy's own "failed", which says no more than the list of names.
     if code > 1 {
         problem = Some(system::explain(code));
@@ -211,12 +244,14 @@ mod tests {
             &sum,
             says(sum.clone())
         ));
-        assert!(!permitted(installer, &sum, |_, _| Err("offline".into())));
+        assert!(!permitted(installer, &sum, |_, _| Err(
+            catalog::Error::NotASaver
+        )));
         assert!(!permitted(installer, "abc", says("abc".into())));
         let asked = std::cell::RefCell::new(None);
         permitted(installer, &sum, |n, v| {
             *asked.borrow_mut() = Some((n.to_string(), v.to_string()));
-            Err(String::new())
+            Err(catalog::Error::NotASaver)
         });
         assert_eq!(
             asked.take(),

@@ -142,6 +142,25 @@ pub fn open_control_panel() -> io::Result<()> {
 }
 
 /// What a Windows Installer exit code means.
+/// Why Windows Installer did not do what it was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    #[error("Could not start Windows Installer: {0}")]
+    Start(#[source] io::Error),
+    #[error("{}", explain(*.0))]
+    Exit(u32),
+}
+
+impl InstallError {
+    /// The exit code that tells a waiting window why: the installer's own, else 1.
+    pub fn code(&self) -> u32 {
+        match self {
+            Self::Exit(code) => *code,
+            Self::Start(_) => 1,
+        }
+    }
+}
+
 pub fn explain(code: u32) -> String {
     match code {
         1602 => "Cancelled.".into(),
@@ -152,18 +171,18 @@ pub fn explain(code: u32) -> String {
 }
 
 /// Runs Windows Installer. The error is its exit code, when it got as far as having one.
-fn msiexec(action: &str, target: &std::ffi::OsStr) -> Result<(), u32> {
+fn msiexec(action: &str, target: &std::ffi::OsStr) -> Result<(), InstallError> {
     let program = saver_file("msiexec").with_file_name("msiexec.exe");
     let status = Command::new(program)
         .arg(action)
         .arg(target)
         .args(["/passive", "/norestart"])
         .status()
-        .map_err(|_| 1u32)?;
+        .map_err(InstallError::Start)?;
     match status.code().map(|c| c as u32) {
         // 3010: done, and Windows wants a restart at some point.
         Some(0 | 3010) => Ok(()),
-        code => Err(code.unwrap_or(1)),
+        code => Err(InstallError::Exit(code.unwrap_or(1))),
     }
 }
 
@@ -179,17 +198,31 @@ pub fn outdated<'a>(savers: &'a [Saver], installed: &HashMap<String, Installed>)
         .collect()
 }
 
-pub fn install(msi: &Path) -> Result<(), u32> {
+pub fn install(msi: &Path) -> Result<(), InstallError> {
     msiexec("/i", msi.as_os_str())
 }
 
-pub fn uninstall(product_code: &str) -> Result<(), String> {
-    msiexec("/x", product_code.as_ref()).map_err(explain)
+pub fn uninstall(product_code: &str) -> Result<(), InstallError> {
+    msiexec("/x", product_code.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_why_the_installer_failed() {
+        assert_eq!(InstallError::Exit(1602).to_string(), "Cancelled.");
+        assert_eq!(InstallError::Exit(1602).code(), 1602);
+        assert!(InstallError::Exit(1).to_string().contains("code 1"));
+        let start = InstallError::Start(io::Error::from(io::ErrorKind::NotFound));
+        assert!(
+            start
+                .to_string()
+                .starts_with("Could not start Windows Installer")
+        );
+        assert_eq!(start.code(), 1);
+    }
 
     #[test]
     fn compares_versions_by_number() {

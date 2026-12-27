@@ -3,14 +3,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OWNER: &str = "codegator";
 const SUFFIX: &str = "ScreenSaver";
 const MAX_AGE: u64 = 6 * 60 * 60;
+/// The most that is read of one reply or download.
+const MOST_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saver {
@@ -23,10 +27,47 @@ pub struct Saver {
     pub screenshot: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// Why something from GitHub could not be had.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Could not reach {url}: {source}")]
+    Network {
+        url: String,
+        #[source]
+        source: ureq::Error,
+    },
+    #[error("GitHub's hourly request limit is used up. Try again later.")]
+    RateLimited,
+    #[error("{url} answered with status {status}.")]
+    Status { url: String, status: u16 },
+    #[error("{0} is not somewhere Osrung downloads from.")]
+    Untrusted(String),
+    #[error("GitHub redirected a download nowhere, or too often.")]
+    Redirects,
+    #[error("Unexpected reply from GitHub: {0}")]
+    Reply(String),
+    #[error("Download failed: {0}")]
+    Body(#[source] io::Error),
+    #[error("The download does not match its checksum, so it was not run.")]
+    Checksum,
+    #[error("The details of {0} are not as expected, so it was not downloaded.")]
+    Unsound(String),
+    #[error("Could not save the installer: {0}")]
+    Save(#[source] io::Error),
+    #[error("GitHub does not list {name} {version}.")]
+    NotListed { name: String, version: String },
+    #[error("Not the name of a screen saver.")]
+    NotASaver,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub fetched_at: u64,
     pub savers: Vec<Saver>,
+    /// What GitHub last said about each saver's releases, so that asking again can be answered
+    /// with "no change", which does not count against its hourly limit. Keyed by address.
+    #[serde(default)]
+    pub etags: HashMap<String, String>,
 }
 
 impl Saver {
@@ -155,53 +196,79 @@ fn trusted_host(url: &str) -> bool {
         .is_some_and(|host| HOSTS.contains(&host))
 }
 
-fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+/// What GitHub said to a request.
+enum Reply {
+    Fresh {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+    /// The `etag` that was sent is still current.
+    NotModified,
+}
+
+/// Asks for `url`, with `etag` if an earlier answer is held, and follows redirects only to
+/// GitHub's own hosts.
+fn request(agent: &ureq::Agent, url: &str, etag: Option<&str>) -> Result<Reply, Error> {
     let mut url = url.to_string();
     for _ in 0..5 {
         if !trusted_host(&url) {
-            return Err(format!("{url} is not somewhere Osrung downloads from."));
+            return Err(Error::Untrusted(url));
         }
-        let response = agent
-            .get(&url)
-            .call()
-            .map_err(|e| format!("Could not reach {url}: {e}"))?;
-        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            url = response
+        let mut call = agent.get(&url);
+        if let Some(etag) = etag {
+            call = call.header("If-None-Match", etag);
+        }
+        let mut response = call.call().map_err(|source| Error::Network {
+            url: url.clone(),
+            source,
+        })?;
+        let header = |name: &str| {
+            response
                 .headers()
-                .get("location")
-                .and_then(|l| l.to_str().ok())
-                .ok_or("GitHub redirected a download nowhere.")?
-                .to_string();
-            continue;
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        match response.status().as_u16() {
+            301 | 302 | 303 | 307 | 308 => {
+                url = header("location").ok_or(Error::Redirects)?;
+            }
+            304 => return Ok(Reply::NotModified),
+            429 => return Err(Error::RateLimited),
+            // GitHub answers 403 both when the limit is used up and for other refusals.
+            403 if header("x-ratelimit-remaining").as_deref() == Some("0") => {
+                return Err(Error::RateLimited);
+            }
+            200 => {
+                let etag = header("etag");
+                let mut bytes = Vec::new();
+                // One byte more than the most, to tell a file that is too big from one that fits.
+                response
+                    .body_mut()
+                    .as_reader()
+                    .take(MOST_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(Error::Body)?;
+                if bytes.len() as u64 > MOST_BYTES {
+                    return Err(Error::Body(io::Error::other("it is too big")));
+                }
+                return Ok(Reply::Fresh { bytes, etag });
+            }
+            status => return Err(Error::Status { url, status }),
         }
-        return read_reply(response, &url);
     }
-    Err("GitHub redirected a download too often.".into())
+    Err(Error::Redirects)
 }
 
-fn read_reply(
-    mut response: ureq::http::Response<ureq::Body>,
-    url: &str,
-) -> Result<Vec<u8>, String> {
-    let status = response.status().as_u16();
-    if status == 403 || status == 429 {
-        return Err("GitHub's hourly request limit is used up. Try again later.".into());
+fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Error> {
+    match request(agent, url, None)? {
+        Reply::Fresh { bytes, .. } => Ok(bytes),
+        Reply::NotModified => Err(Error::Reply("it said nothing had changed".into())),
     }
-    if status != 200 {
-        return Err(format!("{url} answered with status {status}."));
-    }
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download failed: {e}"))?;
-    Ok(bytes)
 }
 
-fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, String> {
-    serde_json::from_slice(&get(agent, url)?).map_err(|e| format!("Unexpected reply: {e}"))
+fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, Error> {
+    serde_json::from_slice(&get(agent, url)?).map_err(|e| Error::Reply(e.to_string()))
 }
 
 fn is_saver_repo(repo: &Value) -> bool {
@@ -233,57 +300,140 @@ fn screenshot_path(readme: &str) -> Option<&str> {
     })
 }
 
-/// Asks GitHub what is published now, and caches the answer.
-pub fn fetch() -> Result<Catalog, String> {
+/// How many savers are looked into at once.
+const AT_ONCE: usize = 6;
+/// The most pages of repositories that are read.
+const MOST_PAGES: u32 = 20;
+
+/// One saver, from its repository's entry in GitHub's list. `None` if it has no release to
+/// install. The address and tag of its releases, if they are to be remembered, come with it.
+fn saver_of(
+    agent: &ureq::Agent,
+    repo: &Value,
+    previous: &Catalog,
+) -> Result<Option<(Saver, Option<String>)>, Error> {
+    let name = repo["name"].as_str().unwrap_or_default();
+    let before = previous.savers.iter().find(|s| s.name == name);
+    let url = releases_url(name);
+    let held = before
+        .and_then(|_| previous.etags.get(&url))
+        .map(String::as_str);
+    let description = repo["description"].as_str().unwrap_or_default();
+    let page = repo["html_url"].as_str().unwrap_or_default();
+
+    let (releases, etag) = match request(agent, &url, held)? {
+        Reply::NotModified => {
+            // Only asked with a tag if there was a saver to go with it.
+            return Ok(before.map(|b| {
+                let saver = Saver {
+                    description: description.into(),
+                    page: page.into(),
+                    ..b.clone()
+                };
+                (saver, held.map(str::to_string))
+            }));
+        }
+        Reply::Fresh { bytes, etag } => {
+            let releases: Value =
+                serde_json::from_slice(&bytes).map_err(|e| Error::Reply(e.to_string()))?;
+            (releases, etag)
+        }
+    };
+    let latest = releases.as_array().and_then(|list| {
+        list.iter()
+            .filter(|r| r["draft"] != true && r["prerelease"] != true)
+            .find_map(release_parts)
+    });
+    let Some((version, msi_url, sha256)) = latest else {
+        return Ok(None);
+    };
+    let raw = format!("https://raw.githubusercontent.com/{OWNER}/{name}/HEAD");
+    let screenshot = get(agent, &format!("{raw}/README.md"))
+        .ok()
+        .and_then(|b| screenshot_path(&String::from_utf8_lossy(&b)).map(|p| format!("{raw}/{p}")))
+        .or_else(|| before.and_then(|b| b.screenshot.clone()));
+    let saver = Saver {
+        name: name.into(),
+        description: description.into(),
+        page: page.into(),
+        version,
+        msi_url,
+        sha256,
+        screenshot,
+    };
+    Ok(Some((saver, etag)))
+}
+
+fn releases_url(name: &str) -> String {
+    format!("https://api.github.com/repos/{OWNER}/{name}/releases?per_page=10")
+}
+
+/// Asks GitHub what is published now, and caches the answer. What `previous` knows is used for
+/// whatever has not changed, and for a saver whose own request fails, so that one saver's trouble
+/// does not take the rest of the list with it.
+pub fn fetch(previous: &Catalog) -> Result<Catalog, Error> {
     let agent = agent();
     let mut repos = Vec::new();
-    for page in 1.. {
+    for page in 1..=MOST_PAGES {
         let url = format!("https://api.github.com/users/{OWNER}/repos?per_page=100&page={page}");
         let batch = get_json(&agent, &url)?;
-        let batch = batch.as_array().ok_or("Unexpected reply from GitHub.")?;
+        let batch = batch
+            .as_array()
+            .ok_or_else(|| Error::Reply("not a list".into()))?;
         repos.extend(batch.iter().filter(|r| is_saver_repo(r)).cloned());
         if batch.len() < 100 {
             break;
         }
     }
 
-    let mut savers = Vec::new();
-    for repo in &repos {
-        let name = repo["name"].as_str().unwrap_or_default();
-        let url = format!("https://api.github.com/repos/{OWNER}/{name}/releases?per_page=10");
-        let releases = get_json(&agent, &url)?;
-        let latest = releases.as_array().and_then(|list| {
-            list.iter()
-                .filter(|r| r["draft"] != true && r["prerelease"] != true)
-                .find_map(release_parts)
+    let mut catalog = Catalog {
+        fetched_at: now(),
+        ..Catalog::default()
+    };
+    let mut failure = None;
+    for group in repos.chunks(AT_ONCE) {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = group
+                .iter()
+                .map(|repo| scope.spawn(|| saver_of(&agent, repo, previous)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join()
+                        .unwrap_or_else(|_| Err(Error::Reply("a worker failed".into())))
+                })
+                .collect()
         });
-        let Some((version, msi_url, sha256)) = latest else {
-            continue;
-        };
-        let raw = format!("https://raw.githubusercontent.com/{OWNER}/{name}/HEAD");
-        let screenshot = get(&agent, &format!("{raw}/README.md")).ok().and_then(|b| {
-            screenshot_path(&String::from_utf8_lossy(&b)).map(|p| format!("{raw}/{p}"))
-        });
-        let saver = Saver {
-            name: name.into(),
-            description: repo["description"].as_str().unwrap_or_default().into(),
-            page: repo["html_url"].as_str().unwrap_or_default().into(),
-            version,
-            msi_url,
-            sha256,
-            screenshot,
-        };
-        // One that is not as GitHub gives them is left out, not trusted.
-        if saver.is_sound() {
-            savers.push(saver);
+        for (repo, result) in group.iter().zip(results) {
+            let name = repo["name"].as_str().unwrap_or_default();
+            let found = match result {
+                Ok(found) => found,
+                Err(Error::RateLimited) => return Err(Error::RateLimited),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    // What was known before is better than nothing.
+                    previous
+                        .savers
+                        .iter()
+                        .find(|s| s.name == name)
+                        .map(|s| (s.clone(), previous.etags.get(&releases_url(name)).cloned()))
+                }
+            };
+            // One that is not as GitHub gives them is left out, not trusted.
+            if let Some((saver, etag)) = found.filter(|(s, _)| s.is_sound()) {
+                if let Some(etag) = etag {
+                    catalog.etags.insert(releases_url(name), etag);
+                }
+                catalog.savers.push(saver);
+            }
         }
     }
-    savers.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Some(error) = failure.filter(|_| catalog.savers.is_empty()) {
+        return Err(error);
+    }
+    catalog.savers.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let catalog = Catalog {
-        fetched_at: now(),
-        savers,
-    };
     // The cache only saves requests, so failing to write it is not an error.
     let _ = fs::create_dir_all(data_dir());
     if let Ok(json) = serde_json::to_vec_pretty(&catalog) {
@@ -294,9 +444,9 @@ pub fn fetch() -> Result<Catalog, String> {
 
 /// The checksum GitHub publishes for a saver's installer: asked afresh, from GitHub, by the copy
 /// of Osrung that runs with administrator rights, rather than taken from what started it.
-pub fn published_sha256(name: &str, version: &str) -> Result<String, String> {
+pub fn published_sha256(name: &str, version: &str) -> Result<String, Error> {
     if !valid_name(name) || !valid_version(version) {
-        return Err("Not the name of a screen saver.".into());
+        return Err(Error::NotASaver);
     }
     let url = format!("https://api.github.com/repos/{OWNER}/{name}/releases?per_page=30");
     let releases = get_json(&agent(), &url)?;
@@ -308,20 +458,45 @@ pub fn published_sha256(name: &str, version: &str) -> Result<String, String> {
         .filter_map(release_parts)
         .find(|(v, ..)| v == version)
         .map(|(.., sha256)| sha256)
-        .ok_or_else(|| format!("GitHub does not list {name} {version}."))
+        .ok_or_else(|| Error::NotListed {
+            name: name.into(),
+            version: version.into(),
+        })
+}
+
+fn screenshot_file(saver: &Saver) -> PathBuf {
+    data_dir().join(format!("{}-{}.png", saver.name, saver.version))
 }
 
 /// A saver's screenshot, from the cache or else from GitHub.
 pub fn screenshot(saver: &Saver) -> Option<Vec<u8>> {
     let url = saver.screenshot.as_ref()?;
-    let file = data_dir().join(format!("{}-{}.png", saver.name, saver.version));
+    let file = screenshot_file(saver);
     if let Ok(bytes) = fs::read(&file) {
         return Some(bytes);
     }
     let bytes = get(&agent(), url).ok()?;
     let _ = fs::create_dir_all(data_dir());
-    let _ = fs::write(file, &bytes);
+    // Written whole under another name, then renamed: a file is there only if it is complete,
+    // even if two copies are being saved at once or Osrung is stopped part way.
+    static PARTS: AtomicU64 = AtomicU64::new(0);
+    let part = file.with_extension(format!(
+        "{}.{}.part",
+        std::process::id(),
+        PARTS.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&part, &bytes)
+        .and_then(|()| fs::rename(&part, &file))
+        .is_err()
+    {
+        let _ = fs::remove_file(&part);
+    }
     Some(bytes)
+}
+
+/// Throws away a saver's saved screenshot, for when it turns out not to be a picture.
+pub fn forget_screenshot(saver: &Saver) {
+    let _ = fs::remove_file(screenshot_file(saver));
 }
 
 pub fn matches_checksum(bytes: &[u8], expected: &str) -> bool {
@@ -333,21 +508,18 @@ pub fn matches_checksum(bytes: &[u8], expected: &str) -> bool {
 }
 
 /// Downloads a saver's installer and checks it against the release's checksum.
-pub fn download(saver: &Saver, folder: &Path) -> Result<PathBuf, String> {
+pub fn download(saver: &Saver, folder: &Path) -> Result<PathBuf, Error> {
     if !saver.is_sound() {
-        return Err(format!(
-            "The details of {} are not as expected, so it was not downloaded.",
-            saver.name
-        ));
+        return Err(Error::Unsound(saver.name.clone()));
     }
     let bytes = get(&agent(), &saver.msi_url)?;
     if !matches_checksum(&bytes, &saver.sha256) {
-        return Err("The download does not match its checksum, so it was not run.".into());
+        return Err(Error::Checksum);
     }
     let file = folder.join(format!("{}-{}-x64.msi", saver.name, saver.version));
     fs::create_dir_all(folder)
         .and_then(|()| fs::write(&file, bytes))
-        .map_err(|e| format!("Could not save the installer: {e}"))?;
+        .map_err(Error::Save)?;
     Ok(real_path(&file))
 }
 
@@ -502,6 +674,37 @@ mod tests {
             .is_none()
         );
         assert!(release_parts(&release("v1.0.0", "https://x/a.msi", "sha256:abc")).is_none());
+    }
+
+    #[test]
+    fn names_what_went_wrong() {
+        assert!(
+            Error::RateLimited
+                .to_string()
+                .contains("hourly request limit")
+        );
+        let status = Error::Status {
+            url: "https://github.com/x".into(),
+            status: 403,
+        };
+        assert_eq!(
+            status.to_string(),
+            "https://github.com/x answered with status 403."
+        );
+        assert!(Error::Checksum.to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn keeps_a_screenshot_whole() {
+        let name = format!("TestScreenSaver{}", std::process::id());
+        let mut s = saver();
+        s.name = name;
+        let file = screenshot_file(&s);
+        fs::create_dir_all(data_dir()).unwrap();
+        fs::write(&file, b"not a picture").unwrap();
+        assert_eq!(screenshot(&s).as_deref(), Some(&b"not a picture"[..]));
+        forget_screenshot(&s);
+        assert!(!file.exists());
     }
 
     #[test]
