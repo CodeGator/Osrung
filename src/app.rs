@@ -42,6 +42,8 @@ enum Action {
 }
 
 pub struct App {
+    /// The splash screen shown when the program starts.
+    splash: crate::splash::Splash,
     ctx: egui::Context,
     sender: Sender<Message>,
     receiver: Receiver<Message>,
@@ -70,7 +72,14 @@ impl App {
     pub fn new(ctx: egui::Context, report: Option<Report>) -> Self {
         ctx.set_fonts(crate::fonts::definitions());
         let (sender, receiver) = channel();
+        // Someone whose update has just been installed is waiting to see how it went.
+        let splash = if report.is_some() {
+            crate::splash::Splash::skipped()
+        } else {
+            crate::splash::Splash::new()
+        };
         let mut app = Self {
+            splash,
             ctx,
             sender,
             receiver,
@@ -530,6 +539,11 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        // The program is not drawn until the splash screen is over.
+        let ctx = ui.ctx().clone();
+        if self.splash.show(&ctx) {
+            return;
+        }
         let mut command = None;
         egui::Panel::top("menu").show(ui, |ui| {
             command = chrome::menu(ui, self.chrome_state());

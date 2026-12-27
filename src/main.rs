@@ -10,6 +10,7 @@ mod catalog;
 mod chrome;
 mod fonts;
 mod guide;
+mod splash;
 mod system;
 mod updates;
 mod view;
@@ -36,6 +37,9 @@ fn main() -> eframe::Result {
     std::thread::spawn(updates::install::tidy);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            // Hidden until the splash screen, which has a window of its own, is over. (A
+            // restart after an update has no splash.)
+            .with_visible(report.is_some())
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([420.0, 360.0]),
         ..Default::default()
