@@ -1,0 +1,469 @@
+//! The window.
+
+use crate::batch;
+use crate::brighten::brighten;
+use crate::catalog::{self, Catalog, Saver};
+use crate::system::{self, Installed, Settings};
+use crate::view::View;
+use eframe::egui::{self, Color32, RichText};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+const PANEL: egui::Vec2 = egui::vec2(320.0, 320.0);
+
+enum Message {
+    Catalog(Result<Catalog, String>),
+    Picture(String, egui::ColorImage),
+    Progress(String),
+    /// An install, update or uninstall has ended.
+    Done(Result<String, String>),
+}
+
+enum Action {
+    Install(Saver),
+    UpdateAll(Vec<Saver>),
+    Uninstall(String, Installed),
+    Use(String),
+    Run(String, &'static str),
+    Confirm(Option<String>),
+}
+
+pub struct App {
+    ctx: egui::Context,
+    sender: Sender<Message>,
+    receiver: Receiver<Message>,
+    catalog: Catalog,
+    view: View,
+    installed: HashMap<String, Installed>,
+    settings: Settings,
+    pictures: HashMap<String, egui::TextureHandle>,
+    refreshing: bool,
+    /// Whether an install, update or uninstall is under way.
+    busy: bool,
+    /// The saver whose Uninstall button was pressed once.
+    confirming: Option<String>,
+    status: Result<String, String>,
+    had_focus: bool,
+}
+
+impl App {
+    pub fn new(ctx: egui::Context) -> Self {
+        let (sender, receiver) = channel();
+        let mut app = Self {
+            ctx,
+            sender,
+            receiver,
+            catalog: catalog::load_cache(),
+            view: View::load(),
+            installed: system::installed(),
+            settings: system::settings(),
+            pictures: HashMap::new(),
+            refreshing: false,
+            busy: false,
+            confirming: None,
+            status: Ok(String::new()),
+            had_focus: true,
+        };
+        if app.catalog.is_stale() {
+            app.refresh();
+        } else {
+            app.load_pictures();
+        }
+        app
+    }
+
+    /// Runs `work` off the window's thread, and repaints when it has sent its messages.
+    fn spawn(&self, work: impl FnOnce(&dyn Fn(Message)) + Send + 'static) {
+        let (sender, ctx) = (self.sender.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            work(&|message| {
+                // Sending fails only once the window has closed.
+                let _ = sender.send(message);
+                ctx.request_repaint();
+            });
+        });
+    }
+
+    fn refresh(&mut self) {
+        self.refreshing = true;
+        self.status = Ok(String::new());
+        self.spawn(|send| send(Message::Catalog(catalog::fetch())));
+    }
+
+    fn load_pictures(&self) {
+        let savers = self.catalog.savers.clone();
+        self.spawn(move |send| {
+            for saver in savers {
+                let Some(bytes) = catalog::screenshot(&saver) else {
+                    continue;
+                };
+                let Ok(picture) = image::load_from_memory(&bytes) else {
+                    continue;
+                };
+                let mut small = picture.thumbnail(640, 360).to_rgba8();
+                brighten(&mut small);
+                let size = [small.width() as usize, small.height() as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, small.as_raw());
+                send(Message::Picture(saver.name, image));
+            }
+        });
+    }
+
+    fn rescan(&mut self) {
+        self.installed = system::installed();
+        self.settings = system::settings();
+    }
+
+    fn receive(&mut self) {
+        while let Ok(message) = self.receiver.try_recv() {
+            match message {
+                Message::Catalog(result) => {
+                    self.refreshing = false;
+                    match result {
+                        Ok(catalog) => self.catalog = catalog,
+                        Err(error) => self.status = Err(error),
+                    }
+                    self.load_pictures();
+                }
+                Message::Picture(name, image) => {
+                    let texture = self.ctx.load_texture(&name, image, Default::default());
+                    self.pictures.insert(name, texture);
+                }
+                Message::Progress(text) => self.status = Ok(text),
+                Message::Done(result) => {
+                    self.busy = false;
+                    self.status = result;
+                    self.rescan();
+                }
+            }
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Install(saver) => {
+                self.busy = true;
+                self.confirming = None;
+                self.status = Ok(format!("Installing {}...", saver.name));
+                self.spawn(move |send| {
+                    let folder = catalog::data_dir().join("downloads");
+                    let result = catalog::download(&saver, &folder).and_then(|msi| {
+                        let result = system::install(&msi).map_err(system::explain);
+                        // A leftover installer is harmless.
+                        let _ = std::fs::remove_file(msi);
+                        result
+                    });
+                    send(Message::Done(result.map(|()| {
+                        format!("Installed {} {}.", saver.name, saver.version)
+                    })));
+                });
+            }
+            Action::UpdateAll(savers) => {
+                self.busy = true;
+                self.confirming = None;
+                self.spawn(move |send| {
+                    let folder = catalog::data_dir().join("downloads");
+                    let result =
+                        batch::update_all(&savers, &folder, |text| send(Message::Progress(text)));
+                    send(Message::Done(result));
+                });
+            }
+            Action::Uninstall(name, installed) => {
+                self.busy = true;
+                self.confirming = None;
+                self.status = Ok(format!("Uninstalling {name}..."));
+                let was_active = self.settings.is_active(&system::saver_file(&name));
+                self.spawn(move |send| {
+                    let result = system::uninstall(&installed.product_code).and_then(|()| {
+                        if was_active {
+                            system::set_active(None).map_err(|e| e.to_string())?;
+                        }
+                        Ok(format!("Uninstalled {name}."))
+                    });
+                    send(Message::Done(result));
+                });
+            }
+            Action::Use(name) => {
+                let result = system::set_active(Some(&system::saver_file(&name)));
+                self.report(result, format!("{name} is now your screen saver."));
+            }
+            Action::Run(name, switch) => {
+                let result = system::run_saver(&system::saver_file(&name), switch);
+                self.report(result, String::new());
+            }
+            Action::Confirm(name) => self.confirming = name,
+        }
+    }
+
+    fn report(&mut self, result: std::io::Result<()>, success: String) {
+        self.status = result.map(|()| success).map_err(|e| e.to_string());
+        self.settings = system::settings();
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Osrung");
+            ui.separator();
+            let before = self.view;
+            for view in View::ALL {
+                ui.selectable_value(&mut self.view, view, view.label());
+            }
+            if self.view != before {
+                self.view.save();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!self.refreshing, egui::Button::new("Refresh"))
+                .clicked()
+            {
+                self.refresh();
+            }
+            let outdated = system::outdated(&self.catalog.savers, &self.installed);
+            if !outdated.is_empty() {
+                let label = format!("Update all ({})", outdated.len());
+                let idle = !self.busy && !self.refreshing;
+                if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+                    let savers = outdated.into_iter().cloned().collect();
+                    self.act(Action::UpdateAll(savers));
+                }
+            }
+            if ui.button("Screen saver settings").clicked() {
+                let result = system::open_control_panel();
+                self.report(result, String::new());
+            }
+            if self.refreshing || self.busy {
+                ui.spinner();
+            }
+        });
+    }
+
+    fn is_active(&self, saver: &Saver) -> bool {
+        self.installed.contains_key(&saver.name)
+            && self.settings.is_active(&system::saver_file(&saver.name))
+    }
+
+    fn picture(&self, ui: &mut egui::Ui, saver: &Saver, size: egui::Vec2) {
+        let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        match self.pictures.get(&saver.name) {
+            Some(texture) => egui::Image::new(texture)
+                .maintain_aspect_ratio(true)
+                .paint_at(ui, fit(texture.resolution_vec2(), area)),
+            None => {
+                ui.painter().rect_filled(area, 4.0, Color32::from_gray(40));
+            }
+        }
+    }
+
+    fn title(&self, ui: &mut egui::Ui, saver: &Saver) {
+        ui.horizontal(|ui| {
+            let title = saver.name.trim_end_matches("ScreenSaver");
+            ui.label(RichText::new(title).strong().size(17.0));
+            if self.is_active(saver) {
+                ui.label(RichText::new("In use").color(Color32::from_rgb(80, 180, 90)));
+            }
+        });
+    }
+
+    fn version(&self, ui: &mut egui::Ui, saver: &Saver) {
+        match self.installed.get(&saver.name) {
+            Some(have) if system::is_newer(&saver.version, &have.version) => {
+                ui.label(format!(
+                    "{} installed, {} available",
+                    have.version, saver.version
+                ));
+            }
+            Some(have) => {
+                ui.label(format!("Installed {}", have.version));
+            }
+            None => {
+                ui.label(format!("Version {}", saver.version));
+            }
+        }
+    }
+
+    fn description(&self, ui: &mut egui::Ui, saver: &Saver) {
+        ui.add(egui::Label::new(&saver.description).truncate())
+            .on_hover_text(&saver.description);
+    }
+
+    /// The one thing most likely wanted: install, else update, else use.
+    fn main_button(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) {
+        let idle = !self.busy;
+        match self.installed.get(&saver.name) {
+            None => {
+                if ui.add_enabled(idle, egui::Button::new("Install")).clicked() {
+                    actions.push(Action::Install(saver.clone()));
+                }
+            }
+            Some(have) if system::is_newer(&saver.version, &have.version) => {
+                if ui.add_enabled(idle, egui::Button::new("Update")).clicked() {
+                    actions.push(Action::Install(saver.clone()));
+                }
+            }
+            Some(_) => {
+                let active = self.is_active(saver);
+                if !active && ui.button("Use").clicked() {
+                    actions.push(Action::Use(saver.name.clone()));
+                }
+            }
+        }
+    }
+
+    /// What can be done with an installed saver, apart from the main button.
+    fn other_buttons(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) {
+        let Some(have) = self.installed.get(&saver.name) else {
+            return;
+        };
+        // When the main button is Update, choosing the saver still needs one.
+        if system::is_newer(&saver.version, &have.version)
+            && !self.is_active(saver)
+            && ui.button("Use").clicked()
+        {
+            actions.push(Action::Use(saver.name.clone()));
+        }
+        if ui.button("Preview").clicked() {
+            actions.push(Action::Run(saver.name.clone(), "/s"));
+        }
+        if ui.button("Configure").clicked() {
+            actions.push(Action::Run(saver.name.clone(), "/c"));
+        }
+        if self.confirming.as_deref() != Some(&saver.name)
+            && ui
+                .add_enabled(!self.busy, egui::Button::new("Uninstall"))
+                .clicked()
+        {
+            actions.push(Action::Confirm(Some(saver.name.clone())));
+        }
+    }
+
+    /// The second press of Uninstall. Says whether it is being asked for.
+    fn confirmation(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) -> bool {
+        if self.confirming.as_deref() != Some(&saver.name) {
+            return false;
+        }
+        let Some(have) = self.installed.get(&saver.name) else {
+            return false;
+        };
+        if ui
+            .add_enabled(!self.busy, egui::Button::new("Confirm uninstall"))
+            .clicked()
+        {
+            actions.push(Action::Uninstall(saver.name.clone(), have.clone()));
+        }
+        if ui.button("Keep").clicked() {
+            actions.push(Action::Confirm(None));
+        }
+        true
+    }
+
+    fn all_buttons(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            self.main_button(ui, saver, actions);
+            self.other_buttons(ui, saver, actions);
+            self.confirmation(ui, saver, actions);
+        });
+    }
+
+    fn panel(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) {
+        self.picture(ui, saver, egui::vec2(PANEL.x, 180.0));
+        self.title(ui, saver);
+        self.description(ui, saver);
+        ui.horizontal(|ui| {
+            self.version(ui, saver);
+            ui.hyperlink_to("GitHub", &saver.page);
+        });
+        self.all_buttons(ui, saver, actions);
+    }
+
+    fn row(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            self.picture(ui, saver, egui::vec2(128.0, 72.0));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    self.title(ui, saver);
+                    self.version(ui, saver);
+                    ui.hyperlink_to("GitHub", &saver.page);
+                });
+                self.description(ui, saver);
+                self.all_buttons(ui, saver, actions);
+            });
+        });
+        ui.separator();
+    }
+
+    /// Equal boxes, as many across as fit.
+    fn panels(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            for saver in &self.catalog.savers {
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(PANEL, layout, |ui| {
+                    ui.set_min_size(PANEL);
+                    ui.set_max_width(PANEL.x);
+                    ui.push_id(&saver.name, |ui| self.panel(ui, saver, actions));
+                });
+            }
+        });
+    }
+
+    fn savers(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        match self.view {
+            View::Panels => self.panels(ui, actions),
+            View::List => {
+                for saver in &self.catalog.savers {
+                    ui.push_id(&saver.name, |ui| self.row(ui, saver, actions));
+                }
+            }
+        }
+    }
+}
+
+/// The largest rectangle of the picture's shape that fits in `area`, centered.
+fn fit(size: egui::Vec2, area: egui::Rect) -> egui::Rect {
+    let scale = (area.width() / size.x).min(area.height() / size.y);
+    egui::Rect::from_center_size(area.center(), size * scale)
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.receive();
+        // Windows' own dialogs may have changed things while the user was away.
+        let focus = ctx.input(|i| i.focused);
+        if focus && !self.had_focus {
+            self.rescan();
+        }
+        self.had_focus = focus;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        egui::Panel::top("header").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.header(ui);
+            ui.add_space(6.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| match &self.status {
+            Ok(text) => {
+                ui.label(text);
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+        let mut actions = Vec::new();
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.catalog.savers.is_empty() {
+                ui.label(if self.refreshing {
+                    "Looking for screen savers..."
+                } else {
+                    "No screen savers found. Press Refresh to try again."
+                });
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| self.savers(ui, &mut actions));
+        });
+        for action in actions {
+            self.act(action);
+        }
+    }
+}

@@ -1,0 +1,188 @@
+//! Updating several savers with one admin prompt.
+//!
+//! The window downloads the installers, then starts this program again as administrator with
+//! [`SWITCH`] to run them. The installers wait in a folder the user can write to, so the
+//! administrator copy checks each one again, and holds it open so it cannot change, while
+//! Windows Installer runs it.
+
+use crate::catalog::{self, Saver};
+use crate::system;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+pub const SWITCH: &str = "--install-batch";
+
+/// Lets others read the file, but not write, rename or delete it.
+const FILE_SHARE_READ: u32 = 1;
+
+/// Opens the installer and checks it. It stays unchangeable while the returned file is open.
+fn lock_checked(path: &Path, sha256: &str) -> Option<File> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    catalog::matches_checksum(&bytes, sha256).then_some(file)
+}
+
+/// The administrator's side. `args` are pairs of installer and checksum. Returns the exit code.
+pub fn run(args: &[OsString]) -> i32 {
+    let mut code = 0;
+    for pair in args.chunks(2) {
+        let [path, sha256] = pair else { return 1 };
+        let path = Path::new(path);
+        let Some(_lock) = sha256.to_str().and_then(|s| lock_checked(path, s)) else {
+            code = 1;
+            continue;
+        };
+        // The last failure's code tells the window why.
+        if let Err(failure) = system::install(path) {
+            code = failure as i32;
+        }
+    }
+    code
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// The command line for [`run`]. Windows paths cannot contain quotes, and neither can checksums.
+fn parameters(installers: &[(PathBuf, String)]) -> OsString {
+    let mut line = OsString::from(SWITCH);
+    for (path, sha256) in installers {
+        line.push(" \"");
+        line.push(path);
+        line.push("\" ");
+        line.push(sha256);
+    }
+    line
+}
+
+/// Starts this program as administrator to run the installers, and waits for it.
+fn run_elevated(installers: &[(PathBuf, String)]) -> Result<u32, String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (verb, file) = (wide("runas".as_ref()), wide(program.as_os_str()));
+    let parameters = wide(&parameters(installers));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: The strings are NUL terminated and outlive the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            "Cancelled.".into()
+        } else {
+            format!("Could not ask for administrator rights: {error}")
+        });
+    }
+    let mut code = 1;
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS gave us the process handle, which is closed only here.
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+    }
+    // Which ones failed is worked out from what is installed afterwards.
+    Ok(code)
+}
+
+/// Downloads and installs the latest release of each saver.
+pub fn update_all(
+    savers: &[Saver],
+    folder: &Path,
+    progress: impl Fn(String),
+) -> Result<String, String> {
+    let mut installers = Vec::new();
+    let mut problem = None;
+    for (i, saver) in savers.iter().enumerate() {
+        progress(format!(
+            "Downloading {} of {}: {}...",
+            i + 1,
+            savers.len(),
+            saver.name
+        ));
+        match catalog::download(saver, folder) {
+            Ok(msi) => installers.push((msi, saver.sha256.clone())),
+            Err(error) => problem = Some(error),
+        }
+    }
+    if installers.is_empty() {
+        return Err(problem.unwrap_or_else(|| "There was nothing to update.".into()));
+    }
+
+    progress(format!("Installing {} updates...", installers.len()));
+    let result = run_elevated(&installers);
+    for (msi, _) in &installers {
+        // A leftover installer is harmless.
+        let _ = std::fs::remove_file(msi);
+    }
+    let code = result?;
+    // 1 is the administrator copy's own "failed", which says no more than the list of names.
+    if code > 1 {
+        problem = Some(system::explain(code));
+    }
+
+    let installed = system::installed();
+    summary(savers.len(), &system::outdated(savers, &installed), problem)
+}
+
+fn summary(total: usize, left: &[&Saver], problem: Option<String>) -> Result<String, String> {
+    if left.is_empty() {
+        return Ok(format!("Updated {total} of {total}."));
+    }
+    let names: Vec<_> = left.iter().map(|s| s.name.as_str()).collect();
+    let mut text = format!(
+        "Updated {} of {total}. Not updated: {}.",
+        total - left.len(),
+        names.join(", ")
+    );
+    if let Some(problem) = problem {
+        text = format!("{text} {problem}");
+    }
+    Err(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_paths_for_the_administrator_copy() {
+        let installers = [(PathBuf::from(r"C:\a b\x.msi"), "abc".to_string())];
+        assert_eq!(
+            parameters(&installers),
+            OsString::from(r#"--install-batch "C:\a b\x.msi" abc"#)
+        );
+    }
+
+    #[test]
+    fn holds_a_checked_file_unchanged() {
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let path = std::env::temp_dir().join(format!("osrung-{}.msi", std::process::id()));
+        std::fs::write(&path, "abc").unwrap();
+        assert!(lock_checked(&path, "0000").is_none());
+        let lock = lock_checked(&path, abc).unwrap();
+        assert!(std::fs::write(&path, "abd").is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        drop(lock);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
