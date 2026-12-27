@@ -23,7 +23,8 @@ choose which one runs, all from one window.
 ## Features
 
 - **See every screen saver** CodeGator has published, each with a preview picture, as panels or as
-  a list. Dark pictures are brightened so they can be made out.
+  a list. Dark pictures are brightened so they can be made out. Show only the installed ones, the
+  ones not installed, or those with an update waiting.
 - **Install, update and uninstall** them with a click. **Update all** asks for administrator
   approval only once.
 - **Choose your screen saver**, preview it full screen and open its settings.

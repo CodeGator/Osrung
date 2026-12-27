@@ -69,9 +69,10 @@ const GUIDE: &[Section] = &[
         pictures: &[picture!("window")],
     },
     Section {
-        title: "Panels and list",
+        title: "Panels, list and filters",
         text: &[
             "Choose Panels or List, on the toolbar or in the View menu. Panels shows large pictures, as many across as fit the window. List shows one screen saver to a row. Osrung remembers your choice.",
+            "Above the screen savers, Show narrows them to All, Installed, Not installed, or only those with an Update waiting. Each choice says how many it would show. The same choices are in the View menu. Osrung starts by showing all of them.",
             "Some screen savers are very dark, so Osrung brightens their pictures here to make them easier to see. The screen savers themselves are not changed.",
         ],
         pictures: &[],

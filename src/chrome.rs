@@ -1,6 +1,6 @@
 //! What surrounds the screen savers: the menu, the toolbar and the status bar.
 
-use crate::view::View;
+use crate::view::{Filter, View};
 use eframe::egui::{self, Align, Color32, FontId, Layout, TextFormat, text::LayoutJob};
 use egui_phosphor::regular as icon;
 
@@ -10,6 +10,7 @@ pub enum Command {
     Refresh,
     UpdateAll,
     Show(View),
+    Filter(Filter),
     ScreenSaverSettings,
     Guide,
     CheckForUpdates,
@@ -21,6 +22,7 @@ pub enum Command {
 #[derive(Clone, Copy)]
 pub struct State {
     pub view: View,
+    pub filter: Filter,
     pub can_refresh: bool,
     pub can_update: bool,
     /// How many installed savers have a newer version.
@@ -63,6 +65,11 @@ pub fn menu(ui: &mut egui::Ui, state: State) -> Option<Command> {
             for view in View::ALL {
                 let button = egui::Button::selectable(state.view == view, view.label());
                 item(ui, true, button, Command::Show(view));
+            }
+            ui.separator();
+            for filter in Filter::ALL {
+                let button = egui::Button::selectable(state.filter == filter, filter.label());
+                item(ui, true, button, Command::Filter(filter));
             }
         });
         ui.menu_button("Tools", |ui| {

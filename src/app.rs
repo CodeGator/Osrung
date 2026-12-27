@@ -9,7 +9,7 @@ use crate::guide::Guide;
 use crate::system::{self, Installed, Settings};
 use crate::updates::install::{self, Outcome, Report};
 use crate::updates::{self, Ready, Step, UpdateCheck};
-use crate::view::View;
+use crate::view::{Filter, View};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -49,6 +49,7 @@ pub struct App {
     receiver: Receiver<Message>,
     catalog: Catalog,
     view: View,
+    filter: Filter,
     installed: HashMap<String, Installed>,
     settings: Settings,
     pictures: HashMap<String, egui::TextureHandle>,
@@ -85,6 +86,7 @@ impl App {
             receiver,
             catalog: catalog::load_cache(),
             view: View::load(),
+            filter: Filter::default(),
             installed: system::installed(),
             settings: system::settings(),
             pictures: HashMap::new(),
@@ -241,6 +243,7 @@ impl App {
         let updates = system::outdated(&self.catalog.savers, &self.installed).len();
         chrome::State {
             view: self.view,
+            filter: self.filter,
             can_refresh: !self.refreshing,
             can_update: updates > 0 && !self.busy && !self.refreshing,
             updates,
@@ -262,6 +265,7 @@ impl App {
                 self.view = view;
                 view.save();
             }
+            Command::Filter(filter) => self.filter = filter,
             Command::ScreenSaverSettings => {
                 let result = system::open_control_panel();
                 self.report(result, String::new());
@@ -321,6 +325,50 @@ impl App {
             .find(|s| self.is_active(s))
             .map(|s| s.name.trim_end_matches("ScreenSaver"));
         chrome::summary(savers.len(), installed, self.chrome_state().updates, active)
+    }
+
+    /// Whether the saver has an installed copy that a newer version replaces.
+    fn has_update(&self, saver: &Saver) -> bool {
+        self.installed
+            .get(&saver.name)
+            .is_some_and(|have| system::is_newer(&saver.version, &have.version))
+    }
+
+    fn admitted(&self, filter: Filter, saver: &Saver) -> bool {
+        filter.admits(
+            self.installed.contains_key(&saver.name),
+            self.has_update(saver),
+        )
+    }
+
+    /// The savers the filter lets through.
+    fn shown(&self) -> Vec<&Saver> {
+        let all = &self.catalog.savers;
+        all.iter()
+            .filter(|s| self.admitted(self.filter, s))
+            .collect()
+    }
+
+    /// The choice of which savers to show, with how many each would show.
+    fn filter_bar(&self, ui: &mut egui::Ui) -> Option<Filter> {
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.label("Show:");
+            for filter in Filter::ALL {
+                let count = self
+                    .catalog
+                    .savers
+                    .iter()
+                    .filter(|s| self.admitted(filter, s))
+                    .count();
+                let text = format!("{} ({count})", filter.label());
+                if ui.selectable_label(self.filter == filter, text).clicked() {
+                    chosen = Some(filter);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        chosen
     }
 
     fn is_active(&self, saver: &Saver) -> bool {
@@ -480,7 +528,7 @@ impl App {
     /// Equal boxes, as many across as fit.
     fn panels(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal_wrapped(|ui| {
-            for saver in &self.catalog.savers {
+            for saver in self.shown() {
                 let layout = egui::Layout::top_down(egui::Align::Min);
                 ui.allocate_ui_with_layout(PANEL, layout, |ui| {
                     ui.set_min_size(PANEL);
@@ -495,7 +543,7 @@ impl App {
         match self.view {
             View::Panels => self.panels(ui, actions),
             View::List => {
-                for saver in &self.catalog.savers {
+                for saver in self.shown() {
                     ui.push_id(&saver.name, |ui| self.row(ui, saver, actions));
                 }
             }
@@ -571,6 +619,14 @@ impl eframe::App for App {
                 } else {
                     "No screen savers found. Press F5 to try again."
                 });
+            } else {
+                command = command.or(self.filter_bar(ui).map(Command::Filter));
+                if self.shown().is_empty() {
+                    ui.label(format!(
+                        "No screen savers to show under \"{}\".",
+                        self.filter.label()
+                    ));
+                }
             }
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
