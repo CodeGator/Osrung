@@ -2,6 +2,10 @@
 name = "osrung"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+description = "Install, update, choose and remove CodeGator screen savers."
+license = "MIT"
+publish = false
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
