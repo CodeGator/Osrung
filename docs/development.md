@@ -42,7 +42,7 @@ The preview is the first `docs/images/*.png` in the repository's README, other t
 Each download is checked against its checksum before it is run. That catches a damaged download,
 but not a release that was replaced by someone with access to the repository.
 
-The list is kept for six hours in `%LOCALAPPDATA%\Osrung`, and **Refresh** fetches it again.
+The list is kept for six hours in `%LOCALAPPDATA%\CodeGator\Osrung`, and **Refresh** fetches it again.
 GitHub allows 60 requests an hour without signing in, and one refresh uses about one for each
 screen saver.
 

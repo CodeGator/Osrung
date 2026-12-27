@@ -126,7 +126,7 @@ const GUIDE: &[Section] = &[
             "• Another installation is running: Wait for it to finish, then try again.",
             "• Windows Installer failed with a code: Try again. If it fails again, restart Windows first.",
             "• A screen saver is missing: Only those with a released Windows installer are listed.",
-            "Osrung keeps its list, pictures and view choice in the Osrung folder of your local application data (%LOCALAPPDATA%\\Osrung). It is safe to delete while Osrung is closed.",
+            "Osrung keeps its list, pictures and view choice in the CodeGator\\Osrung folder of your local application data (%LOCALAPPDATA%\\CodeGator\\Osrung). It is safe to delete while Osrung is closed.",
             "Uninstalling Osrung leaves your screen savers installed. Uninstall them first if you want them gone.",
         ],
         pictures: &[],
