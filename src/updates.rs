@@ -10,8 +10,6 @@ use std::time::Duration;
 
 use eframe::egui::{self, Align2, Color32, FontId, RichText};
 
-use crate::catalog;
-
 mod download;
 pub mod install;
 
@@ -161,17 +159,13 @@ fn read_reply(body: &str) -> Result<Release, Problem> {
 
 /// Ask `url` for the latest release.
 fn ask(url: &str) -> Result<Release, Problem> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(catalog::tls())
-        .http_status_as_error(false)
+    let agent: ureq::Agent = crate::http::builder()
         .timeout_global(Some(PATIENCE))
         .build()
         .into();
     let unreachable = "Osrung could not reach GitHub. Check your internet connection.";
     let mut reply = agent
         .get(url)
-        // GitHub refuses a request that does not say what is asking.
-        .header("user-agent", "Osrung")
         .header("accept", "application/vnd.github+json")
         .call()
         .map_err(|e| Problem::with(unreachable, e))?;

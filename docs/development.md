@@ -19,7 +19,8 @@ The app is `target\release\osrung.exe`, a single self-contained file. Run the te
 | `src/app.rs` | The window: the screen savers and what their buttons do |
 | `src/chrome.rs` | The menu, toolbar and status bar |
 | `src/catalog.rs` | What is published on GitHub, and downloading it |
-| `src/system.rs` | What is installed, the chosen screen saver and Windows Installer |
+| `src/system.rs` | What is installed, the chosen screen saver, Windows Installer and where Windows keeps things |
+| `src/http.rs` | The settings every request has in common |
 | `src/batch.rs` | Updating several with one administrator approval |
 | `src/guide.rs` | The user guide |
 | `src/about.rs` | The About box |
@@ -48,6 +49,10 @@ and versions that are safe in a file name, and addresses that lead to `github.co
 (downloads may be redirected only to GitHub's own hosts). The cached list is checked the same way,
 because the user can edit it. The copy of Osrung that **Update all** starts as administrator does
 not take its checksums from its command line either: it asks GitHub for each release's checksum.
+
+In the same way, the helper that installs an update of Osrung itself does not believe the checksum
+in its job file (which anyone running as the user can write): it reads the release's signed
+`SHA256SUMS.txt` again and installs only an installer that matches.
 
 The list is kept for six hours in `%LOCALAPPDATA%\CodeGator\Osrung`, and **Refresh** fetches it again.
 GitHub allows 60 requests an hour without signing in, and one refresh uses about one for each

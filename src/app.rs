@@ -30,6 +30,8 @@ enum Message {
     Progress(String),
     /// An install, update or uninstall has ended.
     Done(Result<String, String>),
+    /// A screen saver has been chosen, or has not.
+    Chosen(Result<String, String>),
     /// What is installed and chosen now, as found by a look in the background.
     Scanned(HashMap<String, Installed>, Settings),
 }
@@ -203,6 +205,11 @@ impl App {
                     self.pictures.insert(name, texture);
                 }
                 Message::Progress(text) => self.status = Ok(text),
+                Message::Chosen(result) => {
+                    self.status = result;
+                    self.settings = system::settings();
+                    self.find_active();
+                }
                 Message::Scanned(installed, settings) => {
                     self.installed = installed;
                     self.settings = settings;
@@ -266,8 +273,17 @@ impl App {
                 });
             }
             Action::Use(name) => {
-                let result = system::set_active(Some(&system::saver_file(&name)));
-                self.report(result, format!("{name} is now your screen saver."));
+                // Windows tells every program of the change and waits for them to answer, and one
+                // that does not can keep it waiting for seconds.
+                self.status = Ok(format!("Choosing {name}..."));
+                self.spawn(move |send| {
+                    let result = system::set_active(Some(&system::saver_file(&name)));
+                    send(Message::Chosen(
+                        result
+                            .map(|()| format!("{name} is now your screen saver."))
+                            .map_err(|e| e.to_string()),
+                    ));
+                });
             }
             Action::Run(name, switch) => {
                 let result = system::run_saver(&system::saver_file(&name), switch);
@@ -358,7 +374,7 @@ impl App {
         }
     }
 
-    fn counts(&self) -> String {
+    fn counts(&self, updates: usize) -> String {
         let savers = &self.catalog.savers;
         let installed = savers
             .iter()
@@ -368,14 +384,12 @@ impl App {
             .iter()
             .find(|s| self.is_active(s))
             .map(|s| s.name.trim_end_matches("ScreenSaver"));
-        chrome::summary(savers.len(), installed, self.chrome_state().updates, active)
+        chrome::summary(savers.len(), installed, updates, active)
     }
 
     /// Whether the saver has an installed copy that a newer version replaces.
     fn has_update(&self, saver: &Saver) -> bool {
-        self.installed
-            .get(&saver.name)
-            .is_some_and(|have| system::is_newer(&saver.version, &have.version))
+        system::has_update(saver, &self.installed)
     }
 
     fn admitted(&self, filter: Filter, saver: &Saver) -> bool {
@@ -443,7 +457,7 @@ impl App {
 
     fn version(&self, ui: &mut egui::Ui, saver: &Saver) {
         match self.installed.get(&saver.name) {
-            Some(have) if system::is_newer(&saver.version, &have.version) => {
+            Some(have) if self.has_update(saver) => {
                 ui.label(format!(
                     "{} installed, {} available",
                     have.version, saver.version
@@ -472,7 +486,7 @@ impl App {
                     actions.push(Action::Install(saver.clone()));
                 }
             }
-            Some(have) if system::is_newer(&saver.version, &have.version) => {
+            Some(_) if self.has_update(saver) => {
                 if ui.add_enabled(idle, egui::Button::new("Update")).clicked() {
                     actions.push(Action::Install(saver.clone()));
                 }
@@ -488,14 +502,11 @@ impl App {
 
     /// What can be done with an installed saver, apart from the main button.
     fn other_buttons(&self, ui: &mut egui::Ui, saver: &Saver, actions: &mut Vec<Action>) {
-        let Some(have) = self.installed.get(&saver.name) else {
+        if !self.installed.contains_key(&saver.name) {
             return;
-        };
+        }
         // When the main button is Update, choosing the saver still needs one.
-        if system::is_newer(&saver.version, &have.version)
-            && !self.is_active(saver)
-            && ui.button("Use").clicked()
-        {
+        if self.has_update(saver) && !self.is_active(saver) && ui.button("Use").clicked() {
             actions.push(Action::Use(saver.name.clone()));
         }
         if ui.button("Preview").clicked() {
@@ -569,9 +580,9 @@ impl App {
     }
 
     /// Equal boxes, as many across as fit.
-    fn panels(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    fn panels(&self, ui: &mut egui::Ui, shown: &[&Saver], actions: &mut Vec<Action>) {
         ui.horizontal_wrapped(|ui| {
-            for saver in self.shown() {
+            for saver in shown {
                 let layout = egui::Layout::top_down(egui::Align::Min);
                 ui.allocate_ui_with_layout(PANEL, layout, |ui| {
                     ui.set_min_size(PANEL);
@@ -582,11 +593,11 @@ impl App {
         });
     }
 
-    fn savers(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    fn savers(&self, ui: &mut egui::Ui, shown: &[&Saver], actions: &mut Vec<Action>) {
         match self.view {
-            View::Panels => self.panels(ui, actions),
+            View::Panels => self.panels(ui, shown, actions),
             View::List => {
-                for saver in self.shown() {
+                for saver in shown {
                     ui.push_id(&saver.name, |ui| self.row(ui, saver, actions));
                 }
             }
@@ -635,18 +646,19 @@ impl eframe::App for App {
         if self.splash.show(&ctx) {
             return;
         }
+        let state = self.chrome_state();
         let mut command = None;
         egui::Panel::top("menu").show(ui, |ui| {
-            command = chrome::menu(ui, self.chrome_state());
+            command = chrome::menu(ui, state);
         });
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
-            command = command.or(chrome::toolbar(ui, self.chrome_state()));
+            command = command.or(chrome::toolbar(ui, state));
             ui.add_space(2.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             let working = self.refreshing || self.busy;
-            chrome::status_bar(ui, &self.status, working, &self.counts());
+            chrome::status_bar(ui, &self.status, working, &self.counts(state.updates));
         });
         if ui.input(|i| i.key_pressed(egui::Key::F5)) && !self.refreshing {
             command = Some(Command::Refresh);
@@ -656,6 +668,7 @@ impl eframe::App for App {
         }
         let mut actions = Vec::new();
         egui::CentralPanel::default().show(ui, |ui| {
+            let shown = self.shown();
             if self.catalog.savers.is_empty() {
                 ui.label(if self.refreshing {
                     "Looking for screen savers..."
@@ -664,7 +677,7 @@ impl eframe::App for App {
                 });
             } else {
                 command = command.or(self.filter_bar(ui).map(Command::Filter));
-                if self.shown().is_empty() {
+                if shown.is_empty() {
                     ui.label(format!(
                         "No screen savers to show under \"{}\".",
                         self.filter.label()
@@ -673,7 +686,7 @@ impl eframe::App for App {
             }
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
-                .show(ui, |ui| self.savers(ui, &mut actions));
+                .show(ui, |ui| self.savers(ui, &shown, &mut actions));
         });
         self.guide.show(ui.ctx(), KEYS);
         about::show(ui.ctx(), &mut self.about);

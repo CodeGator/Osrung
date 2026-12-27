@@ -12,6 +12,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
@@ -110,36 +114,32 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-/// A program that comes with Windows.
-fn system_program(name: &str) -> std::io::Result<PathBuf> {
-    let system = std::env::var_os("SystemRoot")
-        .ok_or_else(|| std::io::Error::other("Windows' folder is not known"))?;
-    Ok(PathBuf::from(system).join("System32").join(name))
-}
-
-/// The ids of the processes in what `tasklist /FO CSV /NH` printed. Lines of
-/// other kinds (it says so when there is none) are passed over.
-fn process_ids(listed: &str) -> Vec<u32> {
-    listed
-        .lines()
-        .filter(|line| line.starts_with('"'))
-        .filter_map(|line| line.split("\",\"").nth(1)?.parse().ok())
-        .collect()
-}
-
-/// The processes `tasklist` finds with `filter`.
-fn listed(filter: &str) -> Result<Vec<u32>, String> {
-    let output = system_program("tasklist.exe")
-        .and_then(|program| {
-            quiet(program)
-                .args(["/FO", "CSV", "/NH", "/FI", filter])
-                .output()
-        })
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+/// The running processes: each one's id and the name of its program file.
+fn processes() -> Result<Vec<(u32, String)>, String> {
+    // SAFETY: The snapshot handle is checked, is used only for the two calls that read it, and is
+    // closed on every path out. The entry is zeroed and given its size, as those calls require,
+    // and the name in it is read only as far as its NUL.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = Vec::new();
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            let name = &entry.szExeFile;
+            let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            found.push((
+                entry.th32ProcessID,
+                String::from_utf16_lossy(&name[..length]),
+            ));
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        Ok(found)
     }
-    Ok(process_ids(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Whether another copy of Osrung is running.
@@ -149,8 +149,9 @@ fn listed(filter: &str) -> Result<Vec<u32>, String> {
 /// If Windows cannot be asked.
 pub fn others_running() -> Result<bool, String> {
     let ours = std::process::id();
-    let running = listed(&format!("IMAGENAME eq {PROGRAM}"))?;
-    Ok(running.iter().any(|&id| id != ours))
+    Ok(processes()?
+        .iter()
+        .any(|(id, name)| *id != ours && name.eq_ignore_ascii_case(PROGRAM)))
 }
 
 fn write(path: &Path, what: &impl Serialize) -> std::io::Result<()> {
@@ -236,6 +237,7 @@ fn install(
     job: &Job,
     log: &Path,
     others: impl FnOnce() -> Result<bool, String>,
+    signed: impl FnOnce(&str) -> Result<String, String>,
     run: impl FnOnce(&Path, &Path) -> std::io::Result<Option<i32>>,
 ) -> Outcome {
     let failed = |why: String| Outcome::Failed(why);
@@ -244,11 +246,24 @@ fn install(
         Ok(true) => return failed("Another copy of Osrung was running.".into()),
         Err(e) => return failed(format!("Windows could not list what is running: {e}")),
     }
+    // The job file is in a folder anyone running as this user can write to, so what it says the
+    // checksum is, is not believed: the release's signed checksum file is read again.
+    let version_ok = super::Version::parse(&job.version).is_some_and(|v| v.released);
+    if !version_ok {
+        return failed("The job does not name a version.".into());
+    }
+    let expected = match signed(&job.version) {
+        Ok(sum) => sum,
+        Err(why) => return failed(format!("The release's signed checksum was not had: {why}")),
+    };
     // Held until the installer has finished with it.
     let held = hold(&job.installer);
     let sum = held.as_ref().ok().map(download::sha256_of);
     match sum {
-        Some(Ok(sum)) if sum == job.sha256 => {}
+        Some(Ok(sum)) if sum == job.sha256 && sum == expected => {}
+        Some(Ok(sum)) if sum == job.sha256 => {
+            return failed("The installer is not the one the release is signed for.".into());
+        }
         Some(Ok(_)) => return failed("The installer was changed after it was checked.".into()),
         _ => return failed("The downloaded installer could not be read.".into()),
     }
@@ -261,7 +276,7 @@ fn install(
 /// Windows' installer, with its progress bar and no questions of its own. It
 /// asks for an administrator's permission itself.
 fn run_installer(installer: &Path, log: &Path) -> std::io::Result<Option<i32>> {
-    let status = quiet(system_program("msiexec.exe")?)
+    let status = quiet(crate::system::system_program("msiexec.exe"))
         .arg("/i")
         .arg(installer)
         .args(["/passive", "/norestart", "/l*v"])
@@ -276,8 +291,8 @@ fn wait_until_gone(pid: u32) -> bool {
     let started = Instant::now();
     loop {
         // If Windows cannot be asked, the installer will find out.
-        match listed(&format!("PID eq {pid}")) {
-            Ok(found) if found.contains(&pid) => {}
+        match processes() {
+            Ok(found) if found.iter().any(|(id, _)| *id == pid) => {}
             _ => return true,
         }
         if started.elapsed() > CLOSING {
@@ -297,7 +312,13 @@ pub fn run_helper(job_file: &Path) {
         return;
     }
     let log = folder.join(LOG);
-    let outcome = install(&job, &log, others_running, run_installer);
+    let outcome = install(
+        &job,
+        &log,
+        others_running,
+        |version| download::signed_checksum(version).map_err(|p| p.text),
+        run_installer,
+    );
     let report = folder.join(REPORT);
     let told = write(
         &report,
@@ -427,21 +448,14 @@ mod tests {
     }
 
     #[test]
-    fn processes_are_read_from_tasklist() {
-        let listed = "\"osrung.exe\",\"41\",\"Console\",\"1\",\"90,112 K\"\r\n\
-                      \"osrung.exe\",\"7\",\"Console\",\"1\",\"1 K\"\r\n";
-        assert_eq!(process_ids(listed), [41, 7]);
-        assert!(process_ids("INFO: No tasks are running which match.\r\n").is_empty());
-    }
-
-    #[test]
     fn windows_is_asked_what_is_running() {
         let ours = std::process::id();
-        assert!(listed(&format!("PID eq {ours}")).unwrap().contains(&ours));
+        let running = processes().unwrap();
+        assert!(running.iter().any(|(id, _)| *id == ours));
         assert!(
-            listed("IMAGENAME eq no-such-program.exe")
-                .unwrap()
-                .is_empty()
+            !running
+                .iter()
+                .any(|(_, name)| name.eq_ignore_ascii_case("no-such-program.exe"))
         );
     }
 
@@ -470,22 +484,47 @@ mod tests {
             assert!(std::fs::write(installer, b"another").is_err());
             Ok(Some(0))
         };
-        assert_eq!(install(&job, &log, || Ok(false), run), Outcome::Installed);
+        let signed = |_: &str| Ok(job.sha256.clone());
+        assert_eq!(
+            install(&job, &log, || Ok(false), signed, run),
+            Outcome::Installed
+        );
         assert_eq!(ran.get(), 1);
         let never = |_: &Path, _: &Path| -> std::io::Result<Option<i32>> { panic!("run") };
         assert!(matches!(
-            install(&job, &log, || Ok(true), never),
+            install(&job, &log, || Ok(true), signed, never),
             Outcome::Failed(why) if why.contains("Another copy")
         ));
         std::fs::write(&job.installer, b"another").unwrap();
         assert!(matches!(
-            install(&job, &log, || Ok(false), never),
+            install(&job, &log, || Ok(false), signed, never),
             Outcome::Failed(why) if why.contains("changed")
         ));
         std::fs::remove_file(&job.installer).unwrap();
         assert!(matches!(
-            install(&job, &log, || Ok(false), never),
+            install(&job, &log, || Ok(false), signed, never),
             Outcome::Failed(why) if why.contains("could not be read")
+        ));
+        // The job file can be written by anyone running as the user, so a checksum in it that
+        // the signed one does not bear out is not enough.
+        std::fs::write(&job.installer, b"installer").unwrap();
+        let other = |_: &str| Ok("0".repeat(64));
+        assert!(matches!(
+            install(&job, &log, || Ok(false), other, never),
+            Outcome::Failed(why) if why.contains("signed for")
+        ));
+        let offline = |_: &str| Err("offline".to_string());
+        assert!(matches!(
+            install(&job, &log, || Ok(false), offline, never),
+            Outcome::Failed(why) if why.contains("offline")
+        ));
+        let bad = Job {
+            version: "../../x".into(),
+            ..job.clone()
+        };
+        assert!(matches!(
+            install(&bad, &log, || Ok(false), signed, never),
+            Outcome::Failed(why) if why.contains("version")
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }

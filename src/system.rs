@@ -2,9 +2,14 @@
 
 use crate::catalog::Saver;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_SETSCREENSAVEACTIVE, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
 };
@@ -46,19 +51,80 @@ pub fn installed() -> HashMap<String, Installed> {
 }
 
 /// Whether `latest` is a newer version than `have`, comparing number by number.
-pub fn is_newer(latest: &str, have: &str) -> bool {
-    let numbers = |v: &str| {
-        let mut parts: Vec<u64> = v.split('.').map(|p| p.parse().unwrap_or(0)).collect();
-        parts.resize(4, 0);
-        parts
+/// A version as something to compare: up to four numbers, and whether it is a release. A label
+/// after a `-` (`1.2.0-beta`) makes it a prerelease, which is older than the release it leads to;
+/// a `+` and what follows it are ignored.
+fn version_key(version: &str) -> ([u64; 4], bool) {
+    let version = version.split_once('+').map_or(version, |(v, _)| v);
+    let (numbers, released) = match version.split_once('-') {
+        Some((numbers, _)) => (numbers, false),
+        None => (version, true),
     };
-    numbers(latest) > numbers(have)
+    let mut key = [0; 4];
+    for (slot, part) in key.iter_mut().zip(numbers.split('.')) {
+        *slot = part.parse().unwrap_or(0);
+    }
+    (key, released)
+}
+
+pub fn is_newer(latest: &str, have: &str) -> bool {
+    version_key(latest) > version_key(have)
+}
+
+/// Whether `saver` is installed in an older version than the one published.
+pub fn has_update(saver: &Saver, installed: &HashMap<String, Installed>) -> bool {
+    installed
+        .get(&saver.name)
+        .is_some_and(|have| is_newer(&saver.version, &have.version))
+}
+
+/// Windows' System32 folder, as Windows says and not as an environment variable does.
+pub fn system_dir() -> PathBuf {
+    // SAFETY: The first call asks only for the length, with no buffer. The second is given a
+    // buffer of that many characters, and what it says it wrote is read and no more.
+    unsafe {
+        let needed = GetSystemDirectoryW(std::ptr::null_mut(), 0);
+        if needed != 0 {
+            let mut buffer = vec![0u16; needed as usize];
+            let written = GetSystemDirectoryW(buffer.as_mut_ptr(), needed);
+            if written != 0 && written < needed {
+                return PathBuf::from(OsString::from_wide(&buffer[..written as usize]));
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+/// A program that comes with Windows.
+pub fn system_program(name: &str) -> PathBuf {
+    system_dir().join(name)
+}
+
+/// The user's local application data folder, as Windows says.
+pub fn local_app_data() -> Option<PathBuf> {
+    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: On success `path` is a NUL-terminated string that Windows allocated, which is
+    // copied and then freed with CoTaskMemFree, as the function requires. On failure it may
+    // still need freeing, which is the same call, and is not read.
+    unsafe {
+        let result =
+            SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut path);
+        let found = (result >= 0 && !path.is_null()).then(|| {
+            let mut length = 0;
+            while *path.add(length) != 0 {
+                length += 1;
+            }
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
+                path, length,
+            )))
+        });
+        CoTaskMemFree(path.cast());
+        found.filter(|p| p.is_absolute())
+    }
 }
 
 pub fn saver_file(name: &str) -> PathBuf {
-    let windows =
-        std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from);
-    windows.join("System32").join(format!("{name}.scr"))
+    system_dir().join(format!("{name}.scr"))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -134,7 +200,7 @@ pub fn run_saver(file: &Path, switch: &str) -> io::Result<()> {
 
 /// Opens Windows' Screen Saver Settings dialog.
 pub fn open_control_panel() -> io::Result<()> {
-    let program = saver_file("control").with_file_name("control.exe");
+    let program = system_program("control.exe");
     Command::new(program)
         .arg("desk.cpl,,@screensaver")
         .spawn()
@@ -172,7 +238,7 @@ pub fn explain(code: u32) -> String {
 
 /// Runs Windows Installer. The error is its exit code, when it got as far as having one.
 fn msiexec(action: &str, target: &std::ffi::OsStr) -> Result<(), InstallError> {
-    let program = saver_file("msiexec").with_file_name("msiexec.exe");
+    let program = system_program("msiexec.exe");
     let status = Command::new(program)
         .arg(action)
         .arg(target)
@@ -188,14 +254,7 @@ fn msiexec(action: &str, target: &std::ffi::OsStr) -> Result<(), InstallError> {
 
 /// The savers that have a newer release than the one installed.
 pub fn outdated<'a>(savers: &'a [Saver], installed: &HashMap<String, Installed>) -> Vec<&'a Saver> {
-    savers
-        .iter()
-        .filter(|s| {
-            installed
-                .get(&s.name)
-                .is_some_and(|have| is_newer(&s.version, &have.version))
-        })
-        .collect()
+    savers.iter().filter(|s| has_update(s, installed)).collect()
 }
 
 pub fn install(msi: &Path) -> Result<(), InstallError> {
@@ -231,5 +290,18 @@ mod tests {
         assert!(!is_newer("0.3.0", "0.3.0"));
         assert!(!is_newer("0.3", "0.3.0.0"));
         assert!(!is_newer("0.2.0", "0.3.0"));
+        // A prerelease is older than its release, and what follows a `+` does not count.
+        assert!(is_newer("1.2.0", "1.2.0-beta"));
+        assert!(!is_newer("1.2.0-beta", "1.2.0"));
+        assert!(is_newer("1.3.0-beta", "1.2.0"));
+        assert!(!is_newer("1.2.0+build5", "1.2.0"));
+        assert!(!is_newer("nonsense", "0.0.1"));
+    }
+
+    #[test]
+    fn windows_says_where_its_programs_are() {
+        assert!(system_program("kernel32.dll").is_file());
+        assert!(saver_file("x").ends_with("x.scr"));
+        assert!(local_app_data().is_some_and(|p| p.is_dir()));
     }
 }

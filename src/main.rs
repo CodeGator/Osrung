@@ -10,6 +10,7 @@ mod catalog;
 mod chrome;
 mod fonts;
 mod guide;
+mod http;
 mod splash;
 mod system;
 mod updates;

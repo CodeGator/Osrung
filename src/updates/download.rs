@@ -14,7 +14,6 @@ use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 
 use super::Problem;
-use crate::catalog;
 
 /// Where this repository's release files are, less the tag and the name.
 pub const RELEASES: &str = "https://github.com/CodeGator/Osrung/releases/download/";
@@ -158,9 +157,7 @@ fn allowed(url: &str) -> bool {
 
 /// Ask for `url`, following redirects one at a time so each can be checked.
 fn open(from: &From, url: String) -> Result<ureq::http::Response<ureq::Body>, Problem> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(catalog::tls())
-        .http_status_as_error(false)
+    let agent: ureq::Agent = crate::http::builder()
         .https_only(from.strict)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(20)))
@@ -178,7 +175,6 @@ fn open(from: &From, url: String) -> Result<ureq::http::Response<ureq::Body>, Pr
         }
         let reply = agent
             .get(&url)
-            .header("user-agent", "Osrung")
             .call()
             .map_err(|e| Problem::with("The download could not be started.", e))?;
         match reply.status().as_u16() {
@@ -283,7 +279,9 @@ pub(super) fn discard(folder: &Path) {
 }
 
 /// Fetch the installer of `version` and check it.
-fn fetch(from: &From, version: &str, progress: &Progress) -> Result<Ready, Problem> {
+/// The checksum that the release's checksum file gives for its installer, once the file's
+/// signature has been checked, if `from` has a key to check it with.
+fn checksum_of_release(from: &From, version: &str) -> Result<String, Problem> {
     let name = installer_name(version);
     let tag = format!("{}v{version}/", from.releases);
     let sums = open(from, format!("{tag}{CHECKSUMS}"))?
@@ -302,12 +300,28 @@ fn fetch(from: &From, version: &str, progress: &Progress) -> Result<Ready, Probl
             .map_err(|e| Problem::with("The release's signature could not be read.", e))?;
         verify_sums(&sums, &signature, key)?;
     }
-    let expected = checksum_for(&sums, &name).ok_or_else(|| {
+    checksum_for(&sums, &name).ok_or_else(|| {
         Problem::with(
             "The release's checksum file does not list the installer.",
             &name,
         )
-    })?;
+    })
+}
+
+/// What the installed copy of Osrung believes an update's checksum to be: the signed one.
+pub(super) fn signed_checksum(version: &str) -> Result<String, Problem> {
+    let from = From {
+        releases: RELEASES.to_string(),
+        strict: true,
+        key: Some(UPDATE_KEY),
+    };
+    checksum_of_release(&from, version)
+}
+
+fn fetch(from: &From, version: &str, progress: &Progress) -> Result<Ready, Problem> {
+    let name = installer_name(version);
+    let tag = format!("{}v{version}/", from.releases);
+    let expected = checksum_of_release(from, version)?;
     let mut reply = open(from, format!("{tag}{name}"))?;
     let length = reply.body().content_length().unwrap_or(0);
     progress.total.store(length, Ordering::Relaxed);

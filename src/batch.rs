@@ -230,6 +230,44 @@ mod tests {
         );
     }
 
+    fn saver(name: &str) -> Saver {
+        Saver {
+            name: name.into(),
+            description: String::new(),
+            page: String::new(),
+            version: "1.0.0".into(),
+            msi_url: String::new(),
+            sha256: String::new(),
+            screenshot: None,
+        }
+    }
+
+    #[test]
+    fn says_how_many_were_updated_and_which_were_not() {
+        assert_eq!(summary(3, &[], None), Ok("Updated 3 of 3.".into()));
+        let (a, b) = (saver("AScreenSaver"), saver("BScreenSaver"));
+        assert_eq!(
+            summary(3, &[&a, &b], None),
+            Err("Updated 1 of 3. Not updated: AScreenSaver, BScreenSaver.".into())
+        );
+        let said = summary(2, &[&a], Some("Cancelled.".into())).unwrap_err();
+        assert_eq!(
+            said,
+            "Updated 1 of 2. Not updated: AScreenSaver. Cancelled."
+        );
+    }
+
+    #[test]
+    fn says_why_the_administrator_copy_was_not_waited_for() {
+        assert_eq!(ElevateError::Cancelled.to_string(), "Cancelled.");
+        assert!(
+            ElevateError::StillRunning
+                .to_string()
+                .contains("still installing")
+        );
+        assert!(ElevateError::NoProcess.to_string().contains("cannot wait"));
+    }
+
     #[test]
     fn installs_only_what_github_publishes() {
         let sum = "ab".repeat(32);

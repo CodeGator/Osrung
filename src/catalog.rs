@@ -143,8 +143,9 @@ fn now() -> u64 {
 
 /// Where the cache and the downloads live.
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
+    crate::system::local_app_data()
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir)
         .join("CodeGator")
         .join("Osrung")
 }
@@ -160,21 +161,9 @@ pub fn load_cache() -> Catalog {
     catalog
 }
 
-/// Windows' own TLS and trusted certificates.
-pub fn tls() -> ureq::tls::TlsConfig {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build()
-}
-
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .tls_config(tls())
+    crate::http::builder()
         .https_only(true)
-        .user_agent("Osrung")
-        .http_status_as_error(false)
         // Followed by `get`, which checks where each redirect leads.
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(120)))
