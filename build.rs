@@ -11,6 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=assets/phosphor-license.txt");
+    println!("cargo:rerun-if-changed=assets/osrung.ico");
+    embed_icon();
     let metadata = metadata();
     let components = shipped(&metadata);
 
@@ -209,3 +211,14 @@ A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYR
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR \
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS \
 IN THE SOFTWARE.";
+
+/// Gives the program its icon, which Explorer, the taskbar and the Start menu shortcut show.
+#[cfg(windows)]
+fn embed_icon() {
+    let mut resource = winresource::WindowsResource::new();
+    resource.set_icon("assets/osrung.ico");
+    resource.compile().expect("embed the icon");
+}
+
+#[cfg(not(windows))]
+fn embed_icon() {}

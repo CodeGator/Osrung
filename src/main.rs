@@ -40,6 +40,7 @@ fn main() -> eframe::Result {
             // Hidden until the splash screen, which has a window of its own, is over. (A
             // restart after an update has no splash.)
             .with_visible(report.is_some())
+            .with_icon(icon())
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([420.0, 360.0]),
         ..Default::default()
@@ -49,4 +50,17 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc.egui_ctx.clone(), report)))),
     )
+}
+
+/// The icon for the program's window.
+fn icon() -> eframe::egui::IconData {
+    let png: &[u8] = include_bytes!("../assets/icon.png");
+    let image = image::load_from_memory(png)
+        .expect("the icon is a PNG")
+        .into_rgba8();
+    eframe::egui::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    }
 }

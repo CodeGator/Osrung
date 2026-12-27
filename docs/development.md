@@ -26,7 +26,8 @@ The app is `target\release\osrung.exe`, a single self-contained file. Run the te
 | `src/brighten.rs` | Brightening dark preview pictures |
 | `src/view.rs` | Panels or list, remembered between runs |
 | `src/fonts.rs` | The fonts and icons |
-| `build.rs` | Collects the license notices shown in the About box |
+| `build.rs` | Collects the license notices shown in the About box, and embeds the icon in the program |
+| `tools/make-icon.py` | Draws the icon (`assets/icon.png`, `assets/osrung.ico`); run it after changing the design |
 
 ## How screen savers are found
 
