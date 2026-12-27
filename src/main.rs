@@ -2,10 +2,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod app;
 mod batch;
 mod brighten;
 mod catalog;
+mod chrome;
+mod fonts;
+mod guide;
 mod system;
 mod view;
 

@@ -1,8 +1,11 @@
 //! The window.
 
+use crate::about;
 use crate::batch;
 use crate::brighten::brighten;
 use crate::catalog::{self, Catalog, Saver};
+use crate::chrome::{self, Command};
+use crate::guide::Guide;
 use crate::system::{self, Installed, Settings};
 use crate::view::View;
 use eframe::egui::{self, Color32, RichText};
@@ -11,6 +14,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 const PANEL: egui::Vec2 = egui::vec2(320.0, 320.0);
+
+/// The keys, as the user guide lists them.
+const KEYS: &[(&str, &str)] = &[
+    ("F1", "User guide"),
+    ("F5", "Refresh the list"),
+    ("Esc", "Close the About window"),
+];
 
 enum Message {
     Catalog(Result<Catalog, String>),
@@ -45,10 +55,13 @@ pub struct App {
     confirming: Option<String>,
     status: Result<String, String>,
     had_focus: bool,
+    about: about::AboutState,
+    guide: Guide,
 }
 
 impl App {
     pub fn new(ctx: egui::Context) -> Self {
+        ctx.set_fonts(crate::fonts::definitions());
         let (sender, receiver) = channel();
         let mut app = Self {
             ctx,
@@ -64,6 +77,8 @@ impl App {
             confirming: None,
             status: Ok(String::new()),
             had_focus: true,
+            about: about::AboutState::default(),
+            guide: Guide::default(),
         };
         if app.catalog.is_stale() {
             app.refresh();
@@ -201,41 +216,52 @@ impl App {
         self.settings = system::settings();
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Osrung");
-            ui.separator();
-            let before = self.view;
-            for view in View::ALL {
-                ui.selectable_value(&mut self.view, view, view.label());
+    fn chrome_state(&self) -> chrome::State {
+        let updates = system::outdated(&self.catalog.savers, &self.installed).len();
+        chrome::State {
+            view: self.view,
+            can_refresh: !self.refreshing,
+            can_update: updates > 0 && !self.busy && !self.refreshing,
+            updates,
+        }
+    }
+
+    /// Does what was chosen from the menu or the toolbar.
+    fn obey(&mut self, command: Command) {
+        match command {
+            Command::Refresh => self.refresh(),
+            Command::UpdateAll => {
+                let savers = system::outdated(&self.catalog.savers, &self.installed)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.act(Action::UpdateAll(savers));
             }
-            if self.view != before {
-                self.view.save();
+            Command::Show(view) => {
+                self.view = view;
+                view.save();
             }
-            ui.separator();
-            if ui
-                .add_enabled(!self.refreshing, egui::Button::new("Refresh"))
-                .clicked()
-            {
-                self.refresh();
-            }
-            let outdated = system::outdated(&self.catalog.savers, &self.installed);
-            if !outdated.is_empty() {
-                let label = format!("Update all ({})", outdated.len());
-                let idle = !self.busy && !self.refreshing;
-                if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
-                    let savers = outdated.into_iter().cloned().collect();
-                    self.act(Action::UpdateAll(savers));
-                }
-            }
-            if ui.button("Screen saver settings").clicked() {
+            Command::ScreenSaverSettings => {
                 let result = system::open_control_panel();
                 self.report(result, String::new());
             }
-            if self.refreshing || self.busy {
-                ui.spinner();
-            }
-        });
+            Command::Guide => self.guide.bring_up(&self.ctx),
+            Command::About => self.about.open = true,
+            Command::Exit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    fn counts(&self) -> String {
+        let savers = &self.catalog.savers;
+        let installed = savers
+            .iter()
+            .filter(|s| self.installed.contains_key(&s.name))
+            .count();
+        let active = savers
+            .iter()
+            .find(|s| self.is_active(s))
+            .map(|s| s.name.trim_end_matches("ScreenSaver"));
+        chrome::summary(savers.len(), installed, self.chrome_state().updates, active)
     }
 
     fn is_active(&self, saver: &Saver) -> bool {
@@ -436,32 +462,43 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.header(ui);
-            ui.add_space(6.0);
+        let mut command = None;
+        egui::Panel::top("menu").show(ui, |ui| {
+            command = chrome::menu(ui, self.chrome_state());
         });
-        egui::Panel::bottom("status").show(ui, |ui| match &self.status {
-            Ok(text) => {
-                ui.label(text);
-            }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(2.0);
+            command = command.or(chrome::toolbar(ui, self.chrome_state()));
+            ui.add_space(2.0);
         });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            let working = self.refreshing || self.busy;
+            chrome::status_bar(ui, &self.status, working, &self.counts());
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::F5)) && !self.refreshing {
+            command = Some(Command::Refresh);
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::F1)) {
+            command = Some(Command::Guide);
+        }
         let mut actions = Vec::new();
         egui::CentralPanel::default().show(ui, |ui| {
             if self.catalog.savers.is_empty() {
                 ui.label(if self.refreshing {
                     "Looking for screen savers..."
                 } else {
-                    "No screen savers found. Press Refresh to try again."
+                    "No screen savers found. Press F5 to try again."
                 });
             }
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| self.savers(ui, &mut actions));
         });
+        self.guide.show(ui.ctx(), KEYS);
+        about::show(ui.ctx(), &mut self.about);
+        if let Some(command) = command {
+            self.obey(command);
+        }
         for action in actions {
             self.act(action);
         }

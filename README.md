@@ -3,6 +3,8 @@
 A small Windows app to install, update, choose and remove the
 [CodeGator](https://github.com/CodeGator) screen savers.
 
+![Osrung's window](docs/images/window.png)
+
 ## What it does
 
 - Lists every CodeGator screen saver with a preview picture, and shows which
@@ -13,6 +15,11 @@ A small Windows app to install, update, choose and remove the
 - Chooses which one is your screen saver, previews it, and opens its settings.
 - Opens Windows' Screen Saver Settings.
 - Shows them as panels or as a list.
+- Has a menu, a toolbar and a status bar; the status bar counts what is
+  installed and names the screen saver in use. **F5** refreshes.
+- Has a user guide built in: **Help > User guide**, or **F1**.
+- Shows its version, contributors, license and the licenses of the components it
+  is built with, under **About**.
 
 ## Requirements
 
