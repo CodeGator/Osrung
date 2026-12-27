@@ -6,8 +6,8 @@
   none. New version branches are made only by a release (below).
 - **Version branches stay separate.** Never merge, or suggest merging, an older version branch into
   a newer one.
-- **Keep the user guide in step** (`src/guide.rs`) with what it describes, and its picture
-  (`docs/images/window.png`).
+- **Keep the user guide in step** (`src/guide.rs`) with what it describes, and the
+  README's pictures (`docs/images/`).
 - **Stage files by name** (`git add <paths>`), never `git add -A`. Check `git status -s` first.
 - **No credit for Claude** in commit messages, pull requests or the repository's files.
 - **Push only when asked.** A release is asked for as a whole.

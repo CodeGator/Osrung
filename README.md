@@ -1,71 +1,61 @@
 # Osrung
 
-A small Windows app to install, update, choose and remove the
-[CodeGator](https://github.com/CodeGator) screen savers.
+Osrung is a manager for the [CodeGator](https://github.com/CodeGator) screen savers, a desktop
+application for Windows. See every one of them, install the ones you like, keep them up to date and
+choose which one runs, all from one window.
 
-![Osrung's window](docs/images/window.png)
+<p align="center">
+  <a href="https://github.com/CodeGator/Osrung/actions/workflows/check.yml?query=branch%3Amain"><img alt="Check status" src="https://img.shields.io/github/actions/workflow/status/CodeGator/Osrung/check.yml?branch=main&style=flat-square&labelColor=16222c&label=check&logo=github&logoColor=white"></a>
+  <a href="https://github.com/CodeGator/Osrung/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/CodeGator/Osrung?style=flat-square&labelColor=16222c&label=release&color=fad21e"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-fad21e?style=flat-square&labelColor=16222c"></a>
+  <br>
+  <img alt="Runs on Windows x64" src="https://img.shields.io/badge/runs%20on-Windows%20x64-fad21e?style=flat-square&labelColor=16222c">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-fad21e?style=flat-square&labelColor=16222c&logo=rust&logoColor=white">
+  <a href="CONTRIBUTING.md"><img alt="Pull requests are welcome" src="https://img.shields.io/badge/pull%20requests-welcome-fad21e?style=flat-square&labelColor=16222c"></a>
+</p>
 
-## What it does
+<p align="center">
+  <a href="https://github.com/CodeGator/Osrung/releases/latest"><img alt="Download Osrung for Windows" height="40" src="https://img.shields.io/badge/Download%20for%20Windows-16222c?style=for-the-badge"></a>
+</p>
 
-- Lists every CodeGator screen saver with a preview picture, and shows which
-  are installed, out of date or in use. Dark pictures are brightened so they
-  can be made out.
-- Installs, updates and uninstalls them with Windows Installer. **Update all**
-  asks for administrator approval once.
-- Chooses which one is your screen saver, previews it, and opens its settings.
-- Opens Windows' Screen Saver Settings.
-- Shows them as panels or as a list.
-- Has a menu, a toolbar and a status bar; the status bar counts what is
-  installed and names the screen saver in use. **F5** refreshes.
-- Has a user guide built in: **Help > User guide**, or **F1**.
-- Shows its version, contributors, license and the licenses of the components it
-  is built with, under **About**.
+![The screen savers as panels, each with a preview picture and its buttons](docs/images/window.png)
 
-## Requirements
+## Features
 
-Windows on x64. Installing, updating and uninstalling need administrator
-approval, because screen savers are installed into System32.
+- **See every screen saver** CodeGator has published, each with a preview picture, as panels or as
+  a list. Dark pictures are brightened so they can be made out.
+- **Install, update and uninstall** them with a click. **Update all** asks for administrator
+  approval only once.
+- **Choose your screen saver**, preview it full screen and open its settings.
+- **Know where you stand:** the status bar counts what is installed and what has updates, and names
+  the screen saver in use.
+- **Read the user guide** in the app, under **Help > User guide** or with **F1**.
 
-## Install
+Osrung runs on Windows x64. Installing, updating and uninstalling need administrator approval,
+because screen savers are installed into System32. Osrung is not code-signed, so Windows may call
+its publisher unknown. The download is an installer (`.msi`); there is also a portable zip.
 
-Download `Osrung-<version>-x64.msi` from the
-[latest release](https://github.com/CodeGator/Osrung/releases/latest). It
-installs into Program Files and adds a Start menu shortcut. There is also a
-portable zip, which needs no installing.
+## Screenshots
 
-## Build and run
+**The same screen savers as a list**
 
-With [Rust](https://rustup.rs) 1.100 or later:
+![The screen savers as a list, one to a row](docs/images/list.png)
 
-```powershell
-cargo build --release
-```
+**The built-in user guide**
 
-The app is `target\release\osrung.exe`, a single self-contained file.
-It is not code-signed, so Windows may call its publisher unknown.
+![The user guide open, with its contents at the left](docs/images/guide.png)
 
-Run the tests with `cargo test`. `tools\build-installer.ps1` builds the
-installer, and needs the WiX Toolset v5.
+## Feedback and contributing
 
-## How screen savers are found
+The most useful help is to try Osrung on your own computer and report what goes wrong on the
+[Issues page](https://github.com/CodeGator/Osrung/issues), with the message from the status bar when there is one. Pull requests are
+welcome too: please read [how to contribute](CONTRIBUTING.md) first.
 
-A repository under `github.com/codegator` is listed when:
+## Development
 
-- its name ends in `ScreenSaver`, and it is not a fork,
-- it has a release with an asset ending in `x64.msi`,
-- and GitHub reports that asset's SHA-256 checksum.
-
-The preview is the first `docs/images/*.png` in the repository's README, other
-than `settings.png`.
-
-Each download is checked against its checksum before it is run. That catches a
-damaged download, but not a release that was replaced by someone with access to
-the repository.
-
-The list is kept for six hours in `%LOCALAPPDATA%\Osrung`, and **Refresh**
-fetches it again. GitHub allows 60 requests an hour without signing in, and one
-refresh uses about one for each screen saver.
+Osrung is written in Rust. To build it, see the [development notes](docs/development.md).
 
 ## License
 
-[MIT](LICENSE)
+Copyright © 2026 CodeGator. Osrung is free software under the [MIT License](LICENSE), without any
+warranty.
